@@ -9,16 +9,19 @@ from typing import Literal
 
 import pyarrow as pa
 import pyarrow.compute as pc
-from pyiceberg.expressions import AlwaysTrue, And, BooleanExpression, In, Not
+from pyiceberg.expressions import AlwaysFalse, AlwaysTrue, And, BooleanExpression, In, Not
 import substrait.dataframe as sub
 from pyiceberg.catalog import Catalog
 from pyiceberg.exceptions import NoSuchTableError
 from pyiceberg.table import Table
 
-from drumlin import gating
+from drumlin import gating, history, open_end
 from drumlin.engine import DataFusionEngine, plain_type
+from drumlin.collapse import collapse
+from drumlin.writers import IcebergWriter
 from drumlin.model import CompiledModel, Model
 from drumlin.partitions import (
+    Range,
     KeyRegion,
     changed_files,
     files_matching,
@@ -36,6 +39,7 @@ from drumlin.plan import (
     partition_keys,
     read_tables,
     row_local,
+    output_origins,
     used_columns,
 )
 from drumlin.state import ModelState, diff_input, snapshot_id
@@ -118,6 +122,7 @@ class Project:
         max_recompute_fraction: float = 0.8,
         content_diff_max_rows: int = 100_000,
         sources: Iterable[gating.Source] = (),
+        writer=None,
     ):
         """``max_recompute_fraction``: when the changed region still touches more
         than this fraction of an input's files, recompute in full instead.
@@ -127,12 +132,18 @@ class Project:
         that changed) when those files hold at most this many rows. 0 disables
         it.
 
+        ``writer``: how history targets are written, e.g.
+        ``drumlin.SparkWriter.local(catalog)`` for merge-on-read with
+        deletion vectors (default: pyiceberg, copy-on-write).
+
         ``sources``: optional overrides for input tables drumlin doesn't
         build, e.g. ``drumlin.source("raw.customers", as_of=...)``. Usually
         not needed: a table can describe its as-of itself (table property
         ``drumlin.as-of-source``), or its loader can write ``drumlin.as-of``
         into snapshot summaries, as drumlin models do."""
         self.sources = {s.name: s for s in sources}
+        # writes history targets; IcebergWriter (pyiceberg, copy-on-write) by default
+        self.writer = writer or IcebergWriter()
         self.max_recompute_fraction = max_recompute_fraction
         self.content_diff_max_rows = content_diff_max_rows
         self.catalog = catalog
@@ -171,12 +182,18 @@ class Project:
             in_progress.pop()
             local, why_not = row_local(plan)
             delta_ok, why_not_delta = appendable(plan)
+            spec = self.models[name].history
+            query_schema = output_schema(plan)
+            if spec is not None:
+                _check_history(name, spec, self.models[name].complete_on, query_schema)
             compiled[name] = CompiledModel(
                 name=name,
                 plan=plan,
-                fingerprint=fingerprint(plan),
+                # how the output is materialized is part of the model's logic
+                fingerprint=fingerprint(plan) if spec is None else _combined(fingerprint(plan), str(spec)),
                 inputs=inputs,
-                schema=output_schema(plan),
+                # a history table's columns: key, attributes, valid_from, valid_to
+                schema=query_schema if spec is None else _history_schema(query_schema, spec),
                 row_local=local,
                 not_row_local_because=why_not,
                 appendable=delta_ok,
@@ -184,7 +201,10 @@ class Project:
                 partition_keys=partition_keys(plan),
                 used_columns=used_columns(plan),
                 complete_on=self.models[name].complete_on,
+                history=spec,
+                query_schema=query_schema if spec is not None else None,
             )
+            self._check_open_ends(compiled[name])
             key = compiled[name].complete_on
             if key is not None and key not in compiled[name].partition_keys:
                 raise CompileError(
@@ -289,6 +309,36 @@ class Project:
             elif diff.detail:
                 notes.append(f"{name}: {diff.detail}")
 
+        # inputs whose open ends are filled with the as-of: an as-of move changes
+        # what the model sees even without new data
+        moved: dict[str, KeyRegion] = {}
+        ends = self._open_ends(cm)
+        for name, (end, inclusive) in ends.items():
+            if name in upstream or name not in ranges:
+                continue
+            table = self.catalog.load_table(name)
+            now = self._as_of_at(name, table, ranges[name][1])
+            if name not in state.input_as_of:
+                reasons.append(f"{name}: open ends of {end} are now filled with the as-of")
+                only_appends = narrowable = False
+                continue
+            before = gating.parse(state.input_as_of[name])
+            if now != before:
+                reasons.append(f"{name} as-of moved {gating.show(before)} -> {gating.show(now)} "
+                               f"(open ends of {end.column} are filled with it)")
+                only_appends = False
+                incremental[name] = ranges[name]
+                if now is None:
+                    narrowable = False
+                    continue
+                kind = table.schema().as_arrow().field(end.column).type
+                lo, hi = sorted([open_end.fill_value(before, inclusive, kind), open_end.fill_value(now, inclusive, kind)])
+                moved[name] = KeyRegion((), (Range(lo, hi, hi_inclusive=inclusive),), frozenset({"as-of"}))
+        for name in state.input_as_of:
+            if name not in ends:
+                reasons.append(f"{name}: open ends are no longer filled")
+                only_appends = narrowable = False
+
         release: set = set()
         if cm.complete_on is not None and state.pending:
             release = self._releasable(cm, state.pending, ranges)
@@ -299,14 +349,14 @@ class Project:
 
         if not reasons:
             return Action(cm.name, "skip", notes)
-        # Gated models don't append: rows held back from a delta wouldn't be in
-        # later deltas.
-        if only_appends and cm.appendable and cm.complete_on is None:
+        # Gated models don't append (rows held back from a delta wouldn't be in
+        # later deltas), and history models never write the query's rows as such.
+        if only_appends and cm.appendable and cm.recompute_key is None:
             return Action(cm.name, "append", reasons, ranges)
         if not narrowable:
             return Action(cm.name, "refresh", reasons, full)
 
-        change, why_not = self._changed_partitions(cm, incremental, upstream, ranges, content, release)
+        change, why_not = self._changed_partitions(cm, incremental, upstream, ranges, content, release, moved)
         if change is not None:
             reasons.append(change.describe())
             pinned = {n: (None, end) for n, (_, end) in ranges.items()}
@@ -324,20 +374,24 @@ class Project:
         ranges: dict,
         content: dict[str, ContentDiff],
         release: set = frozenset(),
+        moved: dict | None = None,
     ) -> tuple[PartitionChange | None, str]:
         """The narrowest key region to recompute, or why there is none.
 
         A key qualifies when it is bound in every *changed* input; unchanged
         inputs it isn't bound in are read in full.
         """
+        if cm.history is not None and cm.history.form == "snapshots":
+            return None, "a snapshot history is computed in full (a new date can close any key)"
         if not cm.partition_keys:
             return None, "no input column partitions the plan's computation"
         changed = list(incremental)
         usable = {
             out: binding for out, binding in cm.partition_keys.items()
             if all(name in binding for name in changed)
-            # a gated model recomputes along its gating key, so pending values fit in
-            and (cm.complete_on is None or out == cm.complete_on)
+            # gated and history models recompute along their key (pending values
+            # and per-key history updates fit in)
+            and (cm.recompute_key is None or out == cm.recompute_key)
         }
         if not usable:
             keys = "; ".join(f"{out} (bound in {', '.join(b)})" for out, b in cm.partition_keys.items())
@@ -379,6 +433,10 @@ class Project:
         best: PartitionChange | None = None
         for out, binding in usable.items():
             regions = [self._region(tables[n], binding[n], content.get(n), files.get(n)) for n in changed]
+            for n, region in (moved or {}).items():
+                # an as-of move only narrows along the range the filled column bounds
+                end = self._open_ends(cm)[n][0]
+                regions.append(region if isinstance(binding.get(n), Band) and binding[n].hi == end.column else None)
             if any(r is None for r in regions):
                 continue
             if release:
@@ -408,6 +466,7 @@ class Project:
 
     def _materialize(self, cm: CompiledModel, action: Action) -> None:
         pinned = {name: end for name, (_, end) in action.inputs.items()}
+        ends = self._open_ends(cm)
         if action.kind == "append":
             result = self._appended_rows(cm, action)
         else:
@@ -422,6 +481,8 @@ class Project:
                     inputs[name] = table.scan(snapshot_id=end, row_filter=row_filter).to_arrow()
                 else:
                     inputs[name] = table.scan(snapshot_id=end).to_arrow()
+                if end is not None:
+                    inputs[name] = self._filler(cm, name, table, end, ends)(inputs[name])
             result = self.engine.execute(cm.plan, inputs)
         if action.kind == "partitions":
             # Inputs the key isn't bound in were read in full, so the result can
@@ -429,8 +490,11 @@ class Project:
             result = result.filter(action.partitions.region.arrow_filter(action.partitions.target_column))
 
         target = self._try_load(cm.name)
+        if cm.history is not None:
+            return self._write_history(cm, action, result, target, pinned)
         keep: BooleanExpression | None = None  # target rows to leave untouched
-        state = ModelState(fingerprint=cm.fingerprint, inputs=pinned)
+        state = ModelState(fingerprint=cm.fingerprint, inputs=pinned,
+                           input_as_of=self._fill_state(cm, pinned, ends))
         if cm.complete_on is not None:
             result, keep, state = self._gate(cm, action, result, target, pinned)
         if action.kind == "append":
@@ -460,11 +524,127 @@ class Project:
         if target.current_snapshot() is None:
             target.append(result, snapshot_properties=state.to_properties())
         else:
-            target.overwrite(
-                result,
-                overwrite_filter=Not(keep) if keep is not None else AlwaysTrue(),
-                snapshot_properties=state.to_properties(),
+            with warnings.catch_warnings():
+                # the previous build may have had no rows to replace; expected
+                warnings.filterwarnings("ignore", "Delete operation did not match any records")
+                target.overwrite(
+                    result,
+                    overwrite_filter=Not(keep) if keep is not None else AlwaysTrue(),
+                    snapshot_properties=state.to_properties(),
+                )
+
+    # -- history -----------------------------------------------------------
+
+    def _write_history(self, cm: CompiledModel, action: Action, query: pa.Table, target, pinned: dict) -> None:
+        """Store the history the query result stands for; rewrite only touched keys."""
+        spec = cm.history
+        new = collapse(spec, query, cm.query_schema, self.engine)  # in the engine
+        if target is not None and not _same_columns(target, new.schema):
+            # a history target is a function of its query: rebuild it like any model
+            self.catalog.drop_table(cm.name)
+            target = None
+        old = None
+        if target is not None and target.current_snapshot() is not None:
+            scan = target.scan()
+            if action.kind == "partitions":
+                scan = target.scan(row_filter=action.partitions.region.filter(spec.key))
+            old = scan.to_arrow()
+        keys = history.touched(spec, new, old)  # Arrow join, no Python rows
+        action.reasons.append(history.describe(spec, new, keys))
+        rows = new.filter(pc.is_in(new.column(spec.key), value_set=keys))
+        state = ModelState(fingerprint=cm.fingerprint, inputs=pinned, gated=True,
+                           as_of=self._inputs_as_of(cm, pinned),
+                           input_as_of=self._fill_state(cm, pinned, self._open_ends(cm)))
+        self.writer.write_history(self.catalog, cm.name, spec.key, spec.valid_from, rows,
+                                  set(keys.to_pylist()),  # the touched keys only
+                                  state.to_properties())
+
+    def _inputs_as_of(self, cm: CompiledModel, pinned: dict):
+        """The minimum as-of of all inputs, or None unless every one has one."""
+        values = []
+        for name in cm.inputs:
+            table = self.catalog.load_table(name)
+            provider = gating.provider_for(table, pinned.get(name), self.sources.get(name))
+            value = provider.read(table, pinned.get(name)) if provider is not None else None
+            if value is None:
+                return None
+            values.append(value)
+        return min(values) if values else None
+
+    # -- open ends ---------------------------------------------------------
+
+    def _open_ends(self, cm: CompiledModel) -> dict:
+        """Inputs whose open ends are filled: name -> (OpenEnd, inclusive).
+        ``inclusive`` follows the model's band join on that column (exclusive
+        if the plan doesn't use it as a range's upper bound)."""
+        out = {}
+        for name in cm.inputs:
+            table = self._try_load(name)
+            if table is None:
+                continue
+            end = open_end.declared(table, self.sources.get(name))
+            if end is None:
+                continue
+            inclusive = any(
+                isinstance(b.get(name), Band) and b[name].hi == end.column and b[name].hi_inclusive
+                for b in cm.partition_keys.values()
             )
+            out[name] = (end, inclusive)
+        return out
+
+    def _as_of_at(self, name: str, table: Table, snapshot_id: int | None):
+        provider = gating.provider_for(table, snapshot_id, self.sources.get(name))
+        return provider.read(table, snapshot_id) if provider is not None else None
+
+    def _filler(self, cm: CompiledModel, name: str, table: Table, snapshot_id: int | None, ends: dict):
+        """A function filling ``name``'s open ends with its as-of at ``snapshot_id``."""
+        if name not in ends or snapshot_id is None:
+            return lambda data: data
+        end, inclusive = ends[name]
+        as_of = self._as_of_at(name, table, snapshot_id)
+        if as_of is None:
+            raise open_end.OpenEndError(
+                f"{name}: open ends of {end.column} are filled with the as-of, but none is known "
+                "(give it drumlin.as-of-source or drumlin.as-of)"
+            )
+
+        def apply(data: pa.Table) -> pa.Table:
+            i = data.schema.get_field_index(end.column)
+            if i < 0:
+                return data
+            return open_end.fill(data, end, open_end.fill_value(as_of, inclusive, data.schema.field(i).type))
+
+        return apply
+
+    def _fill_state(self, cm: CompiledModel, pinned: dict, ends: dict) -> dict:
+        state = {}
+        for name in ends:
+            if pinned.get(name) is None:
+                continue
+            as_of = self._as_of_at(name, self.catalog.load_table(name), pinned[name])
+            if as_of is not None:
+                state[name] = gating.show(as_of)
+        return state
+
+    def _check_open_ends(self, cm: CompiledModel) -> None:
+        """A filled column must not reach the output: its value moves with the as-of."""
+        ends = self._open_ends(cm)
+        if not ends:
+            return
+        origins = output_origins(cm.plan)
+        if origins is None:
+            raise CompileError(
+                f"model {cm.name!r} reads filled open ends ({', '.join(ends)}) but its plan can't be "
+                "analyzed to check they don't reach the output"
+            )
+        for name, (end, _) in ends.items():
+            for i, origin in enumerate(origins):
+                if (name, end.column) in origin:
+                    raise CompileError(
+                        f"model {cm.name!r} outputs {name}.{end.column} (as {cm.schema.names[i]!r}), whose "
+                        "open ends are filled with the as-of: it would change every day. Output the as-of "
+                        "or a flag instead."
+                    )
 
     # -- gating ----------------------------------------------------------
 
@@ -494,7 +674,7 @@ class Project:
         """Hold back result rows for key values some input isn't ready for."""
         key = cm.complete_on
         rules, ungated, tables = self._rules(cm, pinned)
-        computed = set(result.column(key).to_pylist())
+        computed = set(pc.unique(result.column(key)).to_pylist())  # distinct values only
         # values pending from earlier runs that this run didn't recompute
         old = ModelState.from_table(target) if target is not None else None
         kept = set()
@@ -521,6 +701,7 @@ class Project:
             gated=True,
             pending=pending,
             as_of=gating.propagated(rules, ungated, pending),
+            input_as_of=self._fill_state(cm, pinned, self._open_ends(cm)),
         )
         return result, keep, state
 
@@ -537,6 +718,7 @@ class Project:
         """New output rows for appended inputs, by the delta rule (drumlin.delta)."""
         changed = {n for n, (start, end) in action.inputs.items() if start != end}
         cache: dict[tuple[str, str], pa.Table] = {}
+        ends = self._open_ends(cm)
 
         def contents(name: str, which: str) -> pa.Table:
             if (name, which) not in cache:
@@ -549,6 +731,9 @@ class Project:
                 else:
                     at = end if which == "new" else start
                     data = _empty(table) if at is None else table.scan(snapshot_id=at).to_arrow()
+                at = start if which == "old" else end
+                if at is not None:
+                    data = self._filler(cm, name, table, at, ends)(data)
                 cache[(name, which)] = data
             return cache[(name, which)]
 
@@ -570,7 +755,9 @@ class Project:
         columns = cm.used_columns.get(name)
         if columns is None:
             columns = table.schema().column_names
-        return content_diff(table, list(columns), old, new, self.content_diff_max_rows)
+        ends = self._open_ends(cm)
+        fills = (self._filler(cm, name, table, old, ends), self._filler(cm, name, table, new, ends))
+        return content_diff(table, list(columns), old, new, self.content_diff_max_rows, fills)
 
     def _create_target(self, cm: CompiledModel, schema: pa.Schema) -> Table:
         """Create the target, partitioned like its input on every key column.
@@ -616,6 +803,54 @@ class Project:
                 "nor an existing table in the catalog"
             )
         return table
+
+
+def _combined(*parts: str) -> str:
+    import hashlib
+
+    return hashlib.sha256("|".join(parts).encode()).hexdigest()[:16]
+
+
+def _history_schema(query, spec):
+    """The history table's schema: key, attributes, valid_from, valid_to (the
+    time type of the date / valid_from column, nullable)."""
+    from substrait import type_pb2 as stt
+
+    names = list(query.names)
+    time = spec.date if spec.form == "snapshots" else spec.valid_from
+    columns = [spec.key] + history.attribute_columns(spec, names)
+    out = stt.NamedStruct()
+    out.struct.nullability = query.struct.nullability
+    for column in columns:
+        out.names.append(column)
+        out.struct.types.append(query.struct.types[names.index(column)])
+    for column in (spec.valid_from, spec.valid_to):
+        t = stt.Type()
+        t.CopyFrom(query.struct.types[names.index(time)])
+        getattr(t, t.WhichOneof("kind")).nullability = stt.Type.NULLABILITY_NULLABLE
+        out.names.append(column)
+        out.struct.types.append(t)
+    return out
+
+
+def _check_history(model: str, spec, complete_on: str | None, query) -> None:
+    names = list(query.names)
+    problems = []
+    if complete_on is not None:
+        problems.append("history= can't be combined with complete_on= yet")
+    for column in spec.input_columns():
+        if column not in names:
+            problems.append(f"column {column!r} isn't an output column")
+    if spec.form == "snapshots":
+        for column in (spec.valid_from, spec.valid_to):
+            if column in names:
+                problems.append(f"{column!r} is already an output column (drumlin adds it)")
+    attrs = history.attribute_columns(spec, names)
+    for column in spec.track or ():
+        if column not in attrs:
+            problems.append(f"tracked column {column!r} isn't an attribute column")
+    if problems:
+        raise CompileError(f"model {model!r}: " + "; ".join(problems))
 
 
 def _values(values) -> str:

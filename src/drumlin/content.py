@@ -58,7 +58,8 @@ class ContentDiff:
 
 
 def content_diff(
-    table: Table, columns: list[str], old: int | None, new: int | None, max_rows: int
+    table: Table, columns: list[str], old: int | None, new: int | None, max_rows: int,
+    fills: tuple = (None, None),
 ) -> ContentDiff | None:
     """Rows of ``columns`` that differ between snapshots ``old`` and ``new``.
 
@@ -68,6 +69,10 @@ def content_diff(
     the newly deleted positions are the removed rows. None when that can't be
     done: the old snapshot is gone (expired), a snapshot has equality deletes,
     or the files to read hold more than ``max_rows`` rows.
+
+    ``fills``: functions applied to rows read for the old / new snapshot
+    (open-end filling with that snapshot's as-of), so the diff compares
+    what the model sees.
     """
     if old is not None and table.metadata.snapshot_by_id(old) is None:
         return None
@@ -102,6 +107,9 @@ def content_diff(
     new_counts: Counter = Counter()
     for task, positions, removed in reads:
         data = _rows_at(table, task, columns, positions, deletes)
+        fill = fills[0] if removed else fills[1]
+        if fill is not None:
+            data = fill(data)
         (old_counts if removed else new_counts).update(_counts(data, columns, rows))
     gone_rows, came_rows = old_counts - new_counts, new_counts - old_counts
     removed_files = len({t.file.file_path for t, _, r in reads if r})

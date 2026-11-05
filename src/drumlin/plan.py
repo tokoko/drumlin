@@ -590,3 +590,16 @@ def _field_refs(msg: Message) -> set[int]:
 
     visit(msg)
     return refs
+
+
+def output_origins(plan: stp.Plan) -> list[set[tuple[str, str]]] | None:
+    """For each output column, the (input table, column) pairs it passes
+    through unchanged (bare references, through renames, joins and unions).
+    None if the plan can't be analyzed."""
+    if len(plan.relations) != 1 or not plan.relations[0].HasField("root"):
+        return None
+    ctx = _TraceContext(plan)
+    traced = ctx.trace(plan.relations[0].root.input)
+    if traced is None:
+        return None
+    return [{(ctx.occurrences[o], c) for o, c in origin if isinstance(c, str)} for origin in traced[0]]

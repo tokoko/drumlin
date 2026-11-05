@@ -9,7 +9,7 @@ atomically with the data.
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from pyiceberg.table import Table
 from pyiceberg.table.snapshots import Operation, ancestors_of
@@ -17,6 +17,7 @@ from pyiceberg.table.snapshots import Operation, ancestors_of
 FINGERPRINT_KEY = "drumlin.fingerprint"
 INPUTS_KEY = "drumlin.inputs"
 PENDING_KEY = "drumlin.pending"
+INPUT_AS_OF_KEY = "drumlin.input-as-of"
 AS_OF_KEY = "drumlin.as-of"
 
 
@@ -29,6 +30,8 @@ class ModelState:
     gated: bool = False
     pending: frozenset = frozenset()
     as_of: object = None
+    # inputs whose open ends were filled: the as-of the fill used (ISO text)
+    input_as_of: dict = field(default_factory=dict)
 
     def to_properties(self) -> dict[str, str]:
         from drumlin.gating import encode, show
@@ -37,6 +40,8 @@ class ModelState:
             FINGERPRINT_KEY: self.fingerprint,
             INPUTS_KEY: json.dumps(self.inputs, sort_keys=True),
         }
+        if self.input_as_of:
+            props[INPUT_AS_OF_KEY] = json.dumps(self.input_as_of, sort_keys=True)
         if self.gated:
             props[PENDING_KEY] = encode(self.pending)
             # "none" (not absent) so readers don't fall back to an older snapshot's value
@@ -58,6 +63,7 @@ class ModelState:
             inputs=json.loads(props.get(INPUTS_KEY, "{}")),
             gated=PENDING_KEY in props,
             pending=frozenset(decode(props[PENDING_KEY])) if PENDING_KEY in props else frozenset(),
+            input_as_of=json.loads(props.get(INPUT_AS_OF_KEY, "{}")),
         )
 
 

@@ -17,14 +17,14 @@ class DataFusionEngine:
             namespace, _, _ = name.rpartition(".")
             if namespace:
                 ctx.sql(f"CREATE SCHEMA IF NOT EXISTS {namespace}")
-            table = _normalize(table)
+            table = normalize(table)
             batches = table.to_batches() or [pa.RecordBatch.from_pylist([], schema=table.schema)]
             ctx.register_record_batches(name, [batches])
         logical = Consumer.from_substrait_plan(
             ctx, Serde.deserialize_bytes(plan.SerializeToString())
         )
         result = ctx.create_dataframe_from_logical_plan(logical).to_arrow_table()
-        return _normalize(result)
+        return normalize(result)
 
 
 def plain_type(t: pa.DataType) -> pa.DataType:
@@ -41,7 +41,7 @@ def plain_type(t: pa.DataType) -> pa.DataType:
     return t
 
 
-def _normalize(table: pa.Table) -> pa.Table:
+def normalize(table: pa.Table) -> pa.Table:
     """Plain types, and no field metadata.
 
     Arrow schemas derived from Iceberg schemas (``Schema.as_arrow()``, used for

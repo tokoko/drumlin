@@ -256,8 +256,12 @@ snapshot S" without a data commit. Otherwise it re-diffs every run.
   unbounded (see Range dependencies).
 * DataFusion Substrait consumer: enum function arguments unsupported, and
   `strftime` unsupported (see Derived keys).
-* substrait-python: `extract(MONTH, …)` / `round_calendar` don't resolve, and
-  `.over()` rejects aggregates as window functions.
+* substrait-python: `extract(MONTH, …)` / `round_calendar` don't resolve,
+  `.over()` rejects aggregates as window functions, and `MIN` / `MAX` resolve
+  only for numbers (not dates).
+* substrait-python → DataFusion: a global aggregate (no grouping) fails to
+  decode ("Expression must set rex_type"). Which side is at fault is
+  unverified.
 
 ## Semi-join reduction in delta terms
 
@@ -390,6 +394,10 @@ drumlin.source("raw.customers_history",
                as_of=drumlin.as_of.snapshot_property("as-of"))
 ```
 
+*Built in stage 6.2* (table property `drumlin.open-end` and
+`source(fill_open_end=...)`). Not built: drumlin's own history targets
+setting `drumlin.open-end` on themselves automatically.
+
 **Filling open ends with the as-of.** Opt-in per source
 (`fill_open_end=True`): drumlin replaces open `valid_to`s (NULL or the
 declared sentinel) with the as-of, or as-of + 1 for exclusive `valid_to`,
@@ -416,3 +424,24 @@ open row matched them before and still does), so the only region an as-of
 move creates is the released days. The fill and gating describe the same
 event. The content diff compares filled values, so an identical reload with a
 newer as-of shows exactly that region instead of "unchanged".
+
+## Type-2 targets: next steps
+
+Built in stage 6 (`history=drumlin.scd2.snapshots/intervals`, `IcebergWriter`,
+`SparkWriter`). Open:
+
+* **Incremental snapshots.** The snapshots form computes in full. With a
+  `step` (6.1), a key's versions depend only on its own rows plus the latest
+  date, so while the latest date doesn't move, changed keys could be
+  recomputed alone (the key-region machinery). A new latest date can still
+  close any key that's missing from it.
+* **Large touched-key sets.** `SparkWriter` restricts `NOT MATCHED BY SOURCE`
+  with a literal `IN (...)` list. For many keys, use a key-table join.
+* ~~Version comparison in the engine~~: done in 6.1 (Substrait plan on
+  DataFusion; Arrow-join diff). The content diff's multiset count is still
+  Python, bounded by `content_diff_max_rows`; it could move to the engine the
+  same way (count per distinct row, null-safe join; not `EXCEPT ALL`).
+* **Combining with `complete_on`** (a gated history model).
+* **Composite keys** (`key=("tenant", "id")`).
+* **Snapshot properties from DuckDB.** If DuckDB gains commit properties, a
+  `DuckDBWriter` (REST catalogs) is a lighter alternative to Spark.

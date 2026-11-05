@@ -81,11 +81,21 @@ class as_of:  # noqa: N801 (namespace: drumlin.as_of.snapshot_property(...))
 class Source:
     name: str
     as_of: SnapshotProperty | TableProperty | None = None
+    fill_open_end: str | None = None
 
 
-def source(name: str, *, as_of: SnapshotProperty | TableProperty | None = None) -> Source:
-    """Declare what drumlin should know about an input table it doesn't build."""
-    return Source(name, as_of)
+def source(
+    name: str,
+    *,
+    as_of: SnapshotProperty | TableProperty | None = None,
+    fill_open_end: str | None = None,
+) -> Source:
+    """Declare what drumlin should know about an input table it doesn't build.
+
+    ``fill_open_end``: ``"valid_to"`` (or ``"valid_to:9999-12-31"``) to fill
+    open ends of that column with the as-of on read (see drumlin.open_end).
+    Overrides the table's ``drumlin.open-end`` property."""
+    return Source(name, as_of, fill_open_end)
 
 
 def provider_for(table: Table, snapshot_id: int | None, declared: Source | None):
@@ -174,7 +184,9 @@ def has_data(table: Table, column: str, snapshot_id: int | None, values: set) ->
     if snapshot_id is None or not candidates:
         return set()
     data = table.scan(snapshot_id=snapshot_id, row_filter=In(column, candidates), selected_fields=(column,)).to_arrow()
-    return set(data.column(column).to_pylist())
+    import pyarrow.compute as pc
+
+    return set(pc.unique(data.column(column)).to_pylist())  # distinct values only
 
 
 def propagated(rules: list[Rule], ungated_inputs: list[str], pending: set) -> Any:

@@ -889,3 +889,242 @@ loader that stops updating its as-of leaves days visibly held
 Tests: 5 more in `tests/test_gating.py` (the convention key, both descriptor
 kinds including propagation without `sources=`, override precedence, invalid
 descriptor). The walkthrough `examples/stage5_gating.py` uses the descriptor.
+
+---
+
+## Stage 6: type-2 targets (`history=drumlin.scd2...`)
+
+### What changed for users
+
+A model whose query returns a **history** can have drumlin store it type-2
+style, as versions with `valid_from` / `valid_to` (exclusive, NULL = current),
+collapsing consecutive versions whose tracked values are identical. Two forms:
+
+```python
+# one row per key per date it exists; a missing row means deleted that day
+@drumlin.model("dim.customer_history",
+               history=drumlin.scd2.snapshots(key="customer_id", date="snapshot_date"))
+def customer_history(table):
+    return table("raw.customer_snapshots").select("customer_id", "segment", "snapshot_date")
+
+# validity already given; overlapping intervals of a key are an error
+@drumlin.model("dim.customer_periods",
+               history=drumlin.scd2.intervals(key="customer_id", valid_from="valid_from", valid_to="valid_to"))
+def customer_periods(table): ...
+```
+
+`track=[...]` narrows which columns start a new version; the others take
+their latest value. The target's columns are key, attributes, `valid_from`,
+`valid_to`, the convention the band joins of stage 4.1 recognize.
+
+```python
+project = drumlin.Project(catalog, models, writer=drumlin.SparkWriter.local(catalog))
+```
+
+`writer=` chooses how history targets are written. The default is
+`IcebergWriter` (pyiceberg, copy-on-write); `SparkWriter` writes v3
+merge-on-read. New: `drumlin.HistoryError`, `drumlin.IcebergWriter`,
+`drumlin.SparkWriter`.
+
+From `examples/stage6_history.py`:
+
+```
+== Jan 4: customer 2 is gov
+   history: 1 customer_id(s) rewritten (2 version(s), 1 current)
+          2  smb      2026-01-01  2026-01-04
+          2  gov      2026-01-04  (current)
+== Jan 5: customer 3 is gone
+          3  ent      2026-01-01  2026-01-05
+== Jan 2's snapshot is restated: customer 1 was vip that day
+          1  smb      2026-01-01  2026-01-02
+          1  vip      2026-01-02  2026-01-03
+          1  smb      2026-01-03  (current)
+```
+
+### Semantics
+
+* **A pure function of the query result.** The stored history is exactly
+  what the query's rows stand for, so it can be rebuilt (dropped and
+  rerun, or recreated on a column change), fingerprinted, and checked
+  against a from-scratch computation like every other model.
+* **Snapshots:** the dates are those present in the data. Per key, runs of
+  identical tracked values on consecutive dates are one version, ending at
+  the first date where the values differ or the key has no row. A gap splits
+  versions. Duplicate rows for a key and date, or a NULL date, are errors.
+* **Intervals:** adjacent intervals (`valid_to` = next `valid_from`) with
+  identical tracked values merge; gaps are kept. Overlaps, empty intervals
+  and NULL `valid_from` are errors.
+
+### Maintenance
+
+* **Only keys whose versions changed are rewritten.** drumlin compares the
+  new versions with the stored ones, per key.
+* **Intervals** recompute only changed keys (the key-region machinery, along
+  the history key). **Snapshots** compute in full, since a new date can close
+  any key, but still write only touched keys.
+* A run with nothing to rewrite still commits (no rows) to record the state.
+* No append mode. The output's `drumlin.as-of` is propagated (the inputs'
+  minimum) for gating downstream.
+
+### Writers
+
+| | `IcebergWriter` (default) | `SparkWriter` |
+|---|---|---|
+| engine | pyiceberg | Spark 4.0 + Iceberg 1.11 |
+| table | format v2 | format v3, merge-on-read |
+| a run's write | overwrite of the touched keys' rows (copy-on-write) | one `MERGE` on (key, valid_from): changed versions updated, new inserted, vanished deleted, restricted to touched keys |
+| state | snapshot summary | snapshot summary, via `spark.sql.iceberg.snapshot-property.*` |
+| downstream reads | the rewritten files | the deletion vectors and the new small files |
+
+`SparkWriter.local(sql_catalog)` builds a local Spark session sharing a
+pyiceberg SQLite `SqlCatalog` through Iceberg's JDBC catalog. Whatever writer
+created a history table must keep writing it: pyiceberg can't write v3.
+
+### How we got here
+
+The first version of this stage built history from a *current-state* table
+by comparing it with the previous target. That's the wrong abstraction: the
+target then isn't a function of its query, can't be rebuilt, and squashes
+changes between runs. It was replaced before being committed. Writing
+deletion vectors was tried with DuckDB first: it writes v3 DVs, and its
+transactions are atomic and can set table properties. But it only attaches
+to REST catalogs, and it can't set snapshot-summary properties (nor can
+pyiceberg commit a snapshot to a v3 table). Spark can do both.
+
+Verified: 13 tests (`tests/test_history.py`) against from-scratch
+computations, and 5 Spark tests (`tests/test_history_spark.py`: one commit
+per run, state in the summary, DVs only for changed versions, vanished
+versions deleted, downstream reading the DVs). Mutations caught: rewriting
+every key (4 failures), absence not closing versions (3), `MERGE` never
+deleting versions (1).
+
+---
+
+## Stage 6.1: the collapse runs in the engine; snapshot steps
+
+### What changed for users
+
+```python
+drumlin.scd2.snapshots(key="customer_id", date="snapshot_date", step="1 day")   # default
+drumlin.scd2.snapshots(key="customer_id", date="snapshot_date", step="7 days")
+drumlin.scd2.snapshots(key="customer_id", date="snapshot_date", step=None)      # irregular
+```
+
+* **`step`** (`"N day(s)"`, a `timedelta`, or an int for integer date
+  columns): a snapshot row for `d` stands for `[d, d + step)`. Islands come
+  from each key's own rows (`LAG(date) = date − step`), and the only
+  table-wide input is the latest date, whose rows are current. **A missing
+  step in the timeline is a `HistoryError`** naming the missing dates. Without
+  the check, a skipped load would read as every key deleted and recreated.
+* **`step=None`**: irregular snapshots, each valid until the next date present
+  in the data.
+
+### How the collapse runs now
+
+Snapshots and intervals share one plan: every row gets an ordering value `n`
+and the value `next` where its validity ends (`n + step`, the next distinct
+date, or `valid_to`). Then gaps and islands, per key in `n` order:
+
+1. a row continues the previous one if `LAG(next) = n` and every tracked
+   column equals its `LAG` (`is_not_distinct_from`);
+2. island = running `SUM` of rows that don't continue (a `ROWS` frame);
+3. each island's last row is a version: `valid_from = FIRST_VALUE(n)` over the
+   island, `valid_to = next`, NULL on the latest date (snapshots with a step).
+
+`drumlin.collapse` builds this as a **Substrait plan** (substrait-python)
+over the registered query result, and DataFusion runs it. Validations
+(NULLs, duplicate (key, date), empty or overlapping intervals, missing steps)
+are small engine queries that return at most 5 rows for the message. The
+touched-key diff against the stored history is an Arrow join on
+(key, valid_from). **No history rows become Python objects anymore.** The
+Python `history.reference_versions()` is kept as the reference the tests
+compare against.
+
+Also: gating converts only *distinct* key values (`pc.unique`) to Python;
+and pyspark 4.0 sends a pyarrow table to the JVM as Arrow record batches
+(`_create_from_arrow_table`, from its source), so `SparkWriter`'s handoff is
+Arrow too.
+
+Still Python objects: the content diff's multiset count over changed files
+(bounded by `content_diff_max_rows`), and the region logic built on it.
+
+### Toolchain gaps hit (worked around)
+
+* substrait-python resolves `MIN` / `MAX` only for numbers, not dates. The
+  plan uses integer day numbers, and `FIRST_VALUE` for the island start.
+* A global aggregate (no grouping) from substrait-python fails to decode in
+  DataFusion ("Expression must set rex_type"). Grouping by a constant works.
+* Aggregates as window functions still need the low-level
+  `window_function(...)` builder (`.over()` rejects them).
+
+Verified: the engine plan matches the Python reference on snapshots (step 1,
+`track=`, `step=None`, weekly with `step="7 days"` / `None`, holes, duplicate
+rows) and intervals (merge, gaps, overlaps). 16 history tests plus 5 Spark
+ones pass. Mutations caught: not comparing tracked columns (7 failures),
+no missing-day check (1), latest date not left open (9).
+
+---
+
+## Stage 6.2: filling open ends with the as-of
+
+### What changed for users
+
+A type-2 input can have its open ends (`valid_to IS NULL`, or a sentinel)
+filled with the end its as-of implies, so models join with the plain range:
+
+```python
+catalog.create_table("raw.customer_history", schema=..., properties={
+    "drumlin.as-of-source": "snapshot-property:as-of",
+    "drumlin.open-end": "valid_to",            # or "valid_to:9999-12-31"
+})
+
+PLAIN = (customer == customer_id) & (day >= valid_from) & (day < valid_to)   # no NULL handling
+```
+
+`drumlin.source(name, fill_open_end="valid_to[:sentinel]")` overrides the
+table property. New: `drumlin.OpenEndError`; snapshot summaries carry
+`drumlin.input-as-of`, the as-of each filled input was read with.
+
+```
+partitions mart.revenue_by_segment  raw.customer_history as-of moved 2026-01-08 -> 2026-01-09
+                                    (open ends of valid_to are filled with it); recomputing day in [2026-01-09, 2026-01-10)
+```
+
+### Semantics
+
+* **The fill:** the as-of + 1 for an exclusive upper bound, the as-of
+  itself for an inclusive one. Inclusiveness follows the model's band join
+  on that column; exclusive if the plan doesn't use it as one. Dates or
+  timestamps: a date as-of against a timestamp column means "through the end
+  of that day".
+* **It happens on every read** of the input (full, region, delta-rule terms,
+  content diff), with the as-of of the snapshot being read, in Arrow. It's
+  not in the model's plan, so the fingerprint doesn't change as the as-of
+  moves.
+* **An as-of move is an input change** even without new data: its recorded
+  value is compared with the current one, which also catches a watermark
+  table property moving without a new snapshot. The region is
+  `[old fill, new fill)` on the key the column bounds. Days at or before the
+  old as-of can't change: an open row matched them before and still does.
+  Models don't append on an as-of move, since the change is in filled values,
+  not appended rows.
+* **Changes come with bounded regions:** the content diff fills removed rows
+  with the old as-of and added rows with the new one. A segment change from
+  Jan 6 recomputes `[Jan 6, as-of]`, not `>= Jan 6`.
+* **Starting or stopping the fill** is a logic change: a full refresh.
+
+### Rules (enforced)
+
+* No as-of known for a filled input: `OpenEndError`. An unfilled open end
+  would silently match nothing under the plain join.
+* A filled column must not reach a model's output (`CompileError`, via
+  `plan.output_origins`): it would change every day and look like a closed
+  interval. Expressions over it in the output see filled values (`IS NULL`
+  is never true), so output the as-of or a flag computed elsewhere.
+
+Also fixed: drumlin's refresh overwrite warned "Delete operation did not
+match any records" when the previous build had no rows.
+
+Verified: 8 tests (`tests/test_open_end.py`) against from-scratch builds with
+the fill applied by hand. Mutations caught: inputs not filled (7 failures),
+as-of moves ignored (2), content diff comparing unfilled values (1).

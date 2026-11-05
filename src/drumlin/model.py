@@ -6,6 +6,8 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 
 import substrait.dataframe as sub
+
+from drumlin.history import Spec as SCD2
 from substrait import plan_pb2 as stp
 from substrait import type_pb2 as stt
 
@@ -23,6 +25,8 @@ class Model:
     # output key whose values are only written once every input feeding them
     # is ready (see drumlin.gating)
     complete_on: str | None = None
+    # materialize the current state as type-2 history (see drumlin.history)
+    history: "SCD2 | None" = None
 
     def __call__(self, table: TableResolver) -> stp.Plan:
         result = self.build(table)
@@ -36,7 +40,9 @@ class Model:
         )
 
 
-def model(name: str, *, complete_on: str | None = None) -> Callable[[ModelFn], Model]:
+def model(
+    name: str, *, complete_on: str | None = None, history: "SCD2 | None" = None
+) -> Callable[[ModelFn], Model]:
     """Declare a model that materializes into the Iceberg table ``name``.
 
     ::
@@ -47,12 +53,15 @@ def model(name: str, *, complete_on: str | None = None) -> Callable[[ModelFn], M
 
     ``complete_on``: an output key (typically a day). Rows for a value of it
     are held back until every input feeding that value is ready for it.
+
+    ``history``: ``drumlin.scd2.snapshots(...)`` or ``drumlin.scd2.intervals(...)``.
+    The query returns a history; drumlin stores it type-2 style.
     """
     if name.count(".") != 1:
         raise ValueError(f"model name must look like 'namespace.table', got {name!r}")
 
     def decorator(fn: ModelFn) -> Model:
-        return Model(name=name, build=fn, complete_on=complete_on)
+        return Model(name=name, build=fn, complete_on=complete_on, history=history)
 
     return decorator
 
@@ -77,3 +86,11 @@ class CompiledModel:
     # input table -> columns the result can depend on (None = all)
     used_columns: dict[str, set[str] | None] = field(default_factory=dict)
     complete_on: str | None = None
+    history: "SCD2 | None" = None
+    # history models: the query's own output schema (``schema`` is the target's)
+    query_schema: stt.NamedStruct | None = None
+
+    @property
+    def recompute_key(self) -> str | None:
+        """The key partial recomputes must run along, if the model has one."""
+        return self.complete_on or (self.history.key if self.history else None)
