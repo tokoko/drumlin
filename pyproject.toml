@@ -22,3 +22,6 @@ build-backend = "uv_build"
 dev = [
     "pytest>=9.2.0",
 ]
+spark = [
+    "pyspark>=4.0,<4.1",
+]

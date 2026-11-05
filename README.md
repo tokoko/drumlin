@@ -10,5 +10,11 @@ uv run pytest
 uv run python examples/stage1_full_refresh.py
 ```
 
+Merge-on-read tests (`tests/test_merge_on_read.py`) need Spark, since pyiceberg
+can't write Iceberg v3 tables. They're skipped unless the `spark` group is
+installed (`uv sync --group spark`) and a Java 17+ runtime is available. The
+first run downloads the Iceberg Spark runtime and the SQLite JDBC driver from
+Maven into `~/.ivy2`.
+
 See `docs/api-evolution.md` for how the API develops stage by stage, and
 `docs/roadmap.md` for needed features not yet scheduled.

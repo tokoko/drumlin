@@ -65,12 +65,22 @@ _MAX_RANGES = 64
 
 @dataclass(frozen=True)
 class Range:
+    """``lo <= v <= hi`` (or ``< hi``); ``hi = None`` means no upper bound."""
+
     lo: Any
     hi: Any
     hi_inclusive: bool = True
 
     def describe(self) -> str:
+        if self.hi is None:
+            return f">= {_show(self.lo)}"
         return f"[{_show(self.lo)}, {_show(self.hi)}{']' if self.hi_inclusive else ')'}"
+
+    def above(self, v: Any) -> bool:
+        """Is ``v`` beyond the upper end?"""
+        if self.hi is None:
+            return False
+        return v > self.hi if self.hi_inclusive else v >= self.hi
 
 
 @dataclass(frozen=True)
@@ -91,6 +101,9 @@ class KeyRegion:
         if len(self.ranges) > 3:
             parts.append(f"+{len(self.ranges) - 3} more ranges")
         return ", ".join(parts)
+
+    def contains(self, v: Any) -> bool:
+        return v in self.values or any(_contains(r, v) for r in self.ranges)
 
     @staticmethod
     def union(regions: list["KeyRegion"]) -> "KeyRegion":
@@ -113,6 +126,9 @@ class KeyRegion:
         if None in self.values:
             parts.append(field.is_null())
         for r in self.ranges:
+            if r.hi is None:
+                parts.append(field >= r.lo)
+                continue
             upper = field <= r.hi if r.hi_inclusive else field < r.hi
             parts.append((field >= r.lo) & upper)
         if not parts:
@@ -131,6 +147,9 @@ class KeyRegion:
         if None in self.values:
             parts.append(IsNull(column))
         for r in self.ranges:
+            if r.hi is None:
+                parts.append(GreaterThanOrEqual(column, r.lo))
+                continue
             upper = LessThanOrEqual if r.hi_inclusive else LessThan
             parts.append(And(GreaterThanOrEqual(column, r.lo), upper(column, r.hi)))
         if not parts:
@@ -145,9 +164,12 @@ class _Builder:
     sources: set[str] = field(default_factory=set)
 
     def build(self) -> KeyRegion:
-        points = [r for r in self.ranges if r.hi_inclusive and r.lo == r.hi]
+        # merge first, so points adjacent to ranges join them; single points
+        # that remain are exact values
+        merged = _merge(self.ranges)
+        points = [r for r in merged if r.hi_inclusive and r.lo == r.hi]
         self.values.update(r.lo for r in points)
-        ranges = _merge([r for r in self.ranges if r not in points])
+        ranges = [r for r in merged if r not in points]
         # exact values already inside a range add nothing
         values = {v for v in self.values if v is None or not any(_contains(r, v) for r in ranges)}
         return KeyRegion(frozenset(values), tuple(ranges), frozenset(self.sources))
@@ -321,16 +343,16 @@ def _transform_range(transform, value: int, field_type: IcebergType) -> Range | 
 
 def _contains(r: Range, v: Any) -> bool:
     try:
-        return r.lo <= v and (v <= r.hi if r.hi_inclusive else v < r.hi)
+        return r.lo <= v and not r.above(v)
     except TypeError:
         return False
 
 
 def _intersect(a: Range, b: Range) -> Range:
     lo = max(a.lo, b.lo)
-    if a.hi < b.hi:
+    if b.hi is None or (a.hi is not None and a.hi < b.hi):
         hi, inclusive = a.hi, a.hi_inclusive
-    elif b.hi < a.hi:
+    elif a.hi is None or b.hi < a.hi:
         hi, inclusive = b.hi, b.hi_inclusive
     else:
         hi, inclusive = a.hi, a.hi_inclusive and b.hi_inclusive
@@ -341,16 +363,35 @@ def _merge(ranges: list[Range]) -> list[Range]:
     merged: list[Range] = []
     for r in sorted(ranges, key=lambda r: r.lo):
         last = merged[-1] if merged else None
-        # overlapping or adjacent: no gap between them either way
-        if last is not None and r.lo <= last.hi:
-            if r.hi > last.hi or (r.hi == last.hi and r.hi_inclusive):
+        # overlapping or adjacent: no gap between them either way (for dates
+        # and integers, [a, b] and [b + 1, c] are adjacent too)
+        if last is not None and (
+            last.hi is None or r.lo <= last.hi or (last.hi_inclusive and successor(last.hi) == r.lo)
+        ):
+            if last.hi is not None and (
+                r.hi is None or r.hi > last.hi or (r.hi == last.hi and r.hi_inclusive)
+            ):
                 merged[-1] = Range(last.lo, r.hi, r.hi_inclusive)
         else:
             merged.append(r)
     if len(merged) > _MAX_RANGES:
-        hull_hi = max(merged, key=lambda r: (r.hi, r.hi_inclusive))
-        merged = [Range(merged[0].lo, hull_hi.hi, hull_hi.hi_inclusive)]
+        if any(r.hi is None for r in merged):
+            merged = [Range(merged[0].lo, None)]
+        else:
+            hull_hi = max(merged, key=lambda r: (r.hi, r.hi_inclusive))
+            merged = [Range(merged[0].lo, hull_hi.hi, hull_hi.hi_inclusive)]
     return merged
+
+
+def successor(v: Any) -> Any:
+    """The next value after ``v`` for discrete types (dates, integers), else None."""
+    if isinstance(v, dt.datetime):
+        return None
+    if isinstance(v, dt.date):
+        return v + dt.timedelta(days=1)
+    if isinstance(v, int) and not isinstance(v, bool):
+        return v + 1
+    return None
 
 
 # -- value decoding -------------------------------------------------------------

@@ -8,12 +8,14 @@ from dataclasses import dataclass, field
 from typing import Literal
 
 import pyarrow as pa
-from pyiceberg.expressions import AlwaysTrue
+import pyarrow.compute as pc
+from pyiceberg.expressions import AlwaysTrue, And, BooleanExpression, In, Not
 import substrait.dataframe as sub
 from pyiceberg.catalog import Catalog
 from pyiceberg.exceptions import NoSuchTableError
 from pyiceberg.table import Table
 
+from drumlin import gating
 from drumlin.engine import DataFusionEngine, plain_type
 from drumlin.model import CompiledModel, Model
 from drumlin.partitions import (
@@ -25,8 +27,10 @@ from drumlin.partitions import (
 )
 from drumlin.delta import appendable
 from drumlin.delta import terms as delta_terms
-from drumlin.content import ContentDiff, content_diff, records
+from drumlin.content import ContentDiff, content_diff
+from drumlin.validity import band_region, overlap_filter
 from drumlin.plan import (
+    Band,
     fingerprint,
     output_schema,
     partition_keys,
@@ -68,6 +72,11 @@ class PartitionChange:
         if self.region is None:
             return f"region of {self.target_column} changed upstream (known after it runs)"
         how = "+".join(sorted(self.region.sources)) or "metadata"
+        if not self.region.values and not self.region.ranges:
+            return (
+                f"no value of {self.target_column} is affected (from {how}); "
+                "recording the new input state only"
+            )
         touched = f", {self.files[0]} of {self.files[1]} file(s)" if self.files else ""
         return f"recomputing {self.target_column} in {self.region.describe()} (from {how}{touched})"
 
@@ -90,6 +99,8 @@ class Action:
     # input name -> (from snapshot exclusive, to snapshot inclusive) to read
     inputs: dict[str, tuple[int | None, int | None]] = field(default_factory=dict)
     partitions: PartitionChange | None = None
+    # gated models, after run(): key values held back, with the reason
+    held: dict = field(default_factory=dict)
 
     def __str__(self) -> str:
         why = "; ".join(self.reasons)
@@ -106,13 +117,22 @@ class Project:
         engine=None,
         max_recompute_fraction: float = 0.8,
         content_diff_max_rows: int = 100_000,
+        sources: Iterable[gating.Source] = (),
     ):
         """``max_recompute_fraction``: when the changed region still touches more
         than this fraction of an input's files, recompute in full instead.
 
         ``content_diff_max_rows``: inputs changed by anything but appends are
-        diffed row by row (on the columns the model reads) when both snapshots
-        have at most this many rows. 0 disables it."""
+        diffed row by row (on the columns the model reads, over only the files
+        that changed) when those files hold at most this many rows. 0 disables
+        it.
+
+        ``sources``: optional overrides for input tables drumlin doesn't
+        build, e.g. ``drumlin.source("raw.customers", as_of=...)``. Usually
+        not needed: a table can describe its as-of itself (table property
+        ``drumlin.as-of-source``), or its loader can write ``drumlin.as-of``
+        into snapshot summaries, as drumlin models do."""
+        self.sources = {s.name: s for s in sources}
         self.max_recompute_fraction = max_recompute_fraction
         self.content_diff_max_rows = content_diff_max_rows
         self.catalog = catalog
@@ -163,7 +183,14 @@ class Project:
                 not_appendable_because=why_not_delta,
                 partition_keys=partition_keys(plan),
                 used_columns=used_columns(plan),
+                complete_on=self.models[name].complete_on,
             )
+            key = compiled[name].complete_on
+            if key is not None and key not in compiled[name].partition_keys:
+                raise CompileError(
+                    f"model {name!r} is complete_on={key!r}, but {key!r} isn't a key of its output "
+                    f"(keys: {', '.join(compiled[name].partition_keys) or 'none'})"
+                )
             return compiled[name]
 
         for name in self.models:
@@ -262,14 +289,24 @@ class Project:
             elif diff.detail:
                 notes.append(f"{name}: {diff.detail}")
 
+        release: set = set()
+        if cm.complete_on is not None and state.pending:
+            release = self._releasable(cm, state.pending, ranges)
+            if release:
+                reasons.append(f"releasing {cm.complete_on} {_values(release)}: inputs now ready")
+            if state.pending - release:
+                notes.append(f"holding {cm.complete_on} {_values(state.pending - release)}")
+
         if not reasons:
             return Action(cm.name, "skip", notes)
-        if only_appends and cm.appendable:
+        # Gated models don't append: rows held back from a delta wouldn't be in
+        # later deltas.
+        if only_appends and cm.appendable and cm.complete_on is None:
             return Action(cm.name, "append", reasons, ranges)
         if not narrowable:
             return Action(cm.name, "refresh", reasons, full)
 
-        change, why_not = self._changed_partitions(cm, incremental, upstream, ranges, content)
+        change, why_not = self._changed_partitions(cm, incremental, upstream, ranges, content, release)
         if change is not None:
             reasons.append(change.describe())
             pinned = {n: (None, end) for n, (_, end) in ranges.items()}
@@ -286,6 +323,7 @@ class Project:
         planned_upstream: dict[str, str],
         ranges: dict,
         content: dict[str, ContentDiff],
+        release: set = frozenset(),
     ) -> tuple[PartitionChange | None, str]:
         """The narrowest key region to recompute, or why there is none.
 
@@ -298,6 +336,8 @@ class Project:
         usable = {
             out: binding for out, binding in cm.partition_keys.items()
             if all(name in binding for name in changed)
+            # a gated model recomputes along its gating key, so pending values fit in
+            and (cm.complete_on is None or out == cm.complete_on)
         }
         if not usable:
             keys = "; ".join(f"{out} (bound in {', '.join(b)})" for out, b in cm.partition_keys.items())
@@ -309,7 +349,10 @@ class Project:
             # support it; column stats might narrow it too, but can't be
             # predicted before the upstream model has written its files.
             for out, binding in usable.items():
-                if all(partition_fields_on(tables[n], binding[n]) for n in changed):
+                if all(
+                    isinstance(binding[n], str) and partition_fields_on(tables[n], binding[n])
+                    for n in changed
+                ):
                     return PartitionChange(out, binding, None), ""
             names = ", ".join(n for n in changed if n in planned_upstream)
             return None, (
@@ -317,31 +360,35 @@ class Project:
                 "still narrow this once it has run)"
             )
 
-        files = {}
+        files: dict = {}
         for name in changed:
             if name in content:
                 continue
             since, until = incremental[name]
+            if any(isinstance(b.get(name), Band) for b in usable.values()):
+                # range-bound inputs need their changed rows, even after appends
+                cd = self._content_diff(cm, name, tables[name], since, until)
+                if cd is not None:
+                    content[name] = cd
+            if name in content:
+                continue
             files[name] = changed_files(tables[name], since, until)
             if files[name] is None:
                 return None, f"the history of {name} since the last build can't be read"
 
         best: PartitionChange | None = None
         for out, binding in usable.items():
-            regions = [
-                KeyRegion(frozenset(content[n].values(binding[n])), (), frozenset({"diff"}))
-                if n in content
-                else key_region(tables[n], binding[n], files[n])
-                for n in changed
-            ]
+            regions = [self._region(tables[n], binding[n], content.get(n), files.get(n)) for n in changed]
             if any(r is None for r in regions):
                 continue
+            if release:
+                regions.append(KeyRegion(frozenset(release), (), frozenset({"pending"})))
             region = KeyRegion.union(regions)
             # Cost: files read across all inputs. Inputs the key isn't bound
             # in are read in full.
             touched, total = 0, 0
             for name in cm.inputs:
-                row_filter = region.filter(binding[name]) if name in binding else AlwaysTrue()
+                row_filter = _input_filter(binding[name], region) if name in binding else AlwaysTrue()
                 m, t = files_matching(tables[name], ranges[name][1], row_filter)
                 touched, total = touched + m, total + t
             change = PartitionChange(out, binding, region, (touched, total))
@@ -371,7 +418,7 @@ class Project:
                     inputs[name] = _empty(table)
                 elif action.kind == "partitions" and name in action.partitions.source_columns:
                     change = action.partitions
-                    row_filter = change.region.filter(change.source_columns[name])
+                    row_filter = _input_filter(change.source_columns[name], change.region)
                     inputs[name] = table.scan(snapshot_id=end, row_filter=row_filter).to_arrow()
                 else:
                     inputs[name] = table.scan(snapshot_id=end).to_arrow()
@@ -380,9 +427,12 @@ class Project:
             # Inputs the key isn't bound in were read in full, so the result can
             # hold rows outside the region; those must not be written.
             result = result.filter(action.partitions.region.arrow_filter(action.partitions.target_column))
-        state = ModelState(fingerprint=cm.fingerprint, inputs=pinned)
 
         target = self._try_load(cm.name)
+        keep: BooleanExpression | None = None  # target rows to leave untouched
+        state = ModelState(fingerprint=cm.fingerprint, inputs=pinned)
+        if cm.complete_on is not None:
+            result, keep, state = self._gate(cm, action, result, target, pinned)
         if action.kind == "append":
             target.append(result, snapshot_properties=state.to_properties())
             return
@@ -390,11 +440,10 @@ class Project:
             with warnings.catch_warnings():
                 # A partition new to the target has no rows to replace; expected.
                 warnings.filterwarnings("ignore", "Delete operation did not match any records")
+                replace = action.partitions.region.filter(action.partitions.target_column)
                 target.overwrite(
                     result,
-                    overwrite_filter=action.partitions.region.filter(
-                        action.partitions.target_column
-                    ),
+                    overwrite_filter=And(replace, Not(keep)) if keep is not None else replace,
                     snapshot_properties=state.to_properties(),
                 )
             return
@@ -411,7 +460,78 @@ class Project:
         if target.current_snapshot() is None:
             target.append(result, snapshot_properties=state.to_properties())
         else:
-            target.overwrite(result, snapshot_properties=state.to_properties())
+            target.overwrite(
+                result,
+                overwrite_filter=Not(keep) if keep is not None else AlwaysTrue(),
+                snapshot_properties=state.to_properties(),
+            )
+
+    # -- gating ----------------------------------------------------------
+
+    def _rules(self, cm: CompiledModel, snapshots: dict) -> tuple[list[gating.Rule], list[str], dict]:
+        """Readiness rules per input, at the given snapshots; plus the inputs
+        that can't gate (no information) and the loaded tables."""
+        binding = cm.partition_keys.get(cm.complete_on, {})
+        rules, ungated, tables = [], [], {}
+        for name in cm.inputs:
+            table = tables[name] = self.catalog.load_table(name)
+            snapshot = snapshots.get(name)
+            provider = gating.provider_for(table, snapshot, self.sources.get(name))
+            if provider is not None:
+                rules.append(gating.Rule(name, "as_of", as_of=provider.read(table, snapshot)))
+            elif isinstance(binding.get(name), str):
+                rules.append(gating.Rule(name, "has_data", column=binding[name], snapshot=snapshot))
+            else:
+                ungated.append(name)
+        return rules, ungated, tables
+
+    def _releasable(self, cm: CompiledModel, pending: frozenset, ranges: dict) -> set:
+        rules, _, tables = self._rules(cm, {n: current for n, (_, current) in ranges.items()})
+        released, _ = gating.ready(rules, set(pending), tables)
+        return released
+
+    def _gate(self, cm: CompiledModel, action: Action, result: pa.Table, target, pinned: dict):
+        """Hold back result rows for key values some input isn't ready for."""
+        key = cm.complete_on
+        rules, ungated, tables = self._rules(cm, pinned)
+        computed = set(result.column(key).to_pylist())
+        # values pending from earlier runs that this run didn't recompute
+        old = ModelState.from_table(target) if target is not None else None
+        kept = set()
+        if old is not None and action.kind == "partitions":
+            kept = {p for p in old.pending if not action.partitions.region.contains(p)}
+        _, held = gating.ready(rules, computed | kept, tables)
+        pending = frozenset(held)
+
+        keep = None
+        withheld = set(held) & computed
+        if withheld:
+            result = result.filter(~pc.field(key).isin(list(withheld)))
+        if held:
+            keep = In(key, set(held))  # previously published rows stay as they were
+            by_reason: dict[str, list] = {}
+            for value, reason in held.items():
+                by_reason.setdefault(reason, []).append(value)
+            for reason, values in by_reason.items():
+                action.reasons.append(f"holding {key} {_values(values)}: {reason}")
+        action.held = dict(held)
+        state = ModelState(
+            fingerprint=cm.fingerprint,
+            inputs=pinned,
+            gated=True,
+            pending=pending,
+            as_of=gating.propagated(rules, ungated, pending),
+        )
+        return result, keep, state
+
+    @staticmethod
+    def _region(table: Table, binding, diff: ContentDiff | None, files) -> KeyRegion | None:
+        """The changed region of one input on the column (or range) it is bound by."""
+        if isinstance(binding, Band):
+            return band_region(diff, binding) if diff is not None else None
+        if diff is not None:
+            return KeyRegion(frozenset(diff.values(binding)), (), frozenset({"diff"}))
+        return key_region(table, binding, files)
 
     def _appended_rows(self, cm: CompiledModel, action: Action) -> pa.Table:
         """New output rows for appended inputs, by the delta rule (drumlin.delta)."""
@@ -444,15 +564,13 @@ class Project:
     def _content_diff(
         self, cm: CompiledModel, name: str, table: Table, old: int | None, new: int | None
     ) -> ContentDiff | None:
-        """Row-level diff of a small input on the columns ``cm`` reads, or None
-        when the input is too big (or its old snapshot is gone)."""
-        sizes = (records(table, old), records(table, new))
-        if any(n is None or n > self.content_diff_max_rows for n in sizes):
+        """Row-level diff of the files that changed, on the columns ``cm`` reads."""
+        if self.content_diff_max_rows <= 0:
             return None
         columns = cm.used_columns.get(name)
         if columns is None:
             columns = table.schema().column_names
-        return content_diff(table, list(columns), old, new)
+        return content_diff(table, list(columns), old, new, self.content_diff_max_rows)
 
     def _create_target(self, cm: CompiledModel, schema: pa.Schema) -> Table:
         """Create the target, partitioned like its input on every key column.
@@ -466,6 +584,8 @@ class Project:
         mirrored: dict = {}
         for out, binding in cm.partition_keys.items():
             for name, column in binding.items():
+                if not isinstance(column, str):
+                    continue  # range bindings don't map to a partition of the target
                 source = self._try_load(name)
                 for pf in partition_fields_on(source, column) if source is not None else []:
                     mirrored[(out, str(pf.transform))] = (out, pf.transform)
@@ -496,6 +616,19 @@ class Project:
                 "nor an existing table in the catalog"
             )
         return table
+
+
+def _values(values) -> str:
+    shown = sorted(values, key=lambda v: (v is None, str(v)))
+    text = ", ".join(gating.show(v) for v in shown[:5])
+    return text + (f", +{len(shown) - 5} more" if len(shown) > 5 else "")
+
+
+def _input_filter(binding, region: KeyRegion):
+    """Rows of an input that can contribute to output rows in ``region``."""
+    if isinstance(binding, Band):
+        return overlap_filter(binding, region)
+    return region.filter(binding)
 
 
 def _empty(table: Table) -> pa.Table:

@@ -1,10 +1,15 @@
 """Row-level diff of an input between two snapshots, on the columns a model uses.
 
-Metadata can't tell a full reload of a table apart from a real change: every
-file is new either way. For small inputs it's cheap to look at the rows
-instead. Only the columns the model's plan can depend on are compared, so a
-reload that only touches other columns (an `updated_at`, an address the
-model never reads) is no change at all for that model.
+Metadata can't tell a full reload of a table apart from a real change, and
+under copy-on-write it says which files were rewritten, not which rows in
+them changed. So drumlin reads the rows themselves, but only of the files that
+differ between the two snapshots: those removed and those added. Unchanged
+files are never read, so the cost follows the size of the change (at most
+what the writer itself just rewrote), not the size of the table.
+
+Only the columns the model's plan can depend on are compared, so a rewrite
+that only touches other columns (an `updated_at`, an address the model never
+reads) is no change at all for that model.
 
 The comparison is of multisets: a row that appears twice before and once
 after has changed, since aggregates see the difference. It is computed here
@@ -19,7 +24,11 @@ from collections import Counter
 from dataclasses import dataclass
 from typing import Any
 
-from pyiceberg.table import Table
+import pyarrow as pa
+from pyiceberg.expressions import AlwaysTrue
+from pyiceberg.io.pyarrow import ArrowScan, _read_deletes
+from pyiceberg.manifest import DataFileContent
+from pyiceberg.table import FileScanTask, Table
 
 
 @dataclass(frozen=True)
@@ -27,6 +36,7 @@ class ContentDiff:
     columns: tuple[str, ...]
     removed: tuple[dict, ...]  # rows only in the old snapshot (with multiplicity)
     added: tuple[dict, ...]  # rows only in the new snapshot
+    files: tuple[int, int] = (0, 0)  # (removed, added) data files read
 
     @property
     def unchanged(self) -> bool:
@@ -38,49 +48,118 @@ class ContentDiff:
 
     def describe(self) -> str:
         n = len(self.columns)
+        read = f"{self.files[0] + self.files[1]} changed file(s) read"
         if self.unchanged:
-            return f"content unchanged in the {n} column(s) the model reads"
+            return f"content unchanged in the {n} column(s) the model reads ({read})"
         return (
             f"{len(self.removed)} row(s) removed, {len(self.added)} added "
-            f"in the {n} column(s) the model reads"
+            f"in the {n} column(s) the model reads ({read})"
         )
 
 
-def records(table: Table, snapshot_id: int | None) -> int | None:
-    """Row count of a snapshot, from its summary."""
-    if snapshot_id is None:
-        return 0
-    snapshot = table.metadata.snapshot_by_id(snapshot_id)
-    if snapshot is None or snapshot.summary is None:
-        return None
-    total = snapshot.summary.additional_properties.get("total-records")
-    return int(total) if total is not None else None
-
-
 def content_diff(
-    table: Table, columns: list[str], old: int | None, new: int | None
+    table: Table, columns: list[str], old: int | None, new: int | None, max_rows: int
 ) -> ContentDiff | None:
-    """Rows of ``columns`` that differ between snapshots ``old`` and ``new``,
-    or None when the old snapshot can't be read (expired)."""
+    """Rows of ``columns`` that differ between snapshots ``old`` and ``new``.
+
+    Only data files that differ between the snapshots are read: files present
+    in just one of them, and files whose row-level deletes changed (position
+    delete files or deletion vectors, under merge-on-read). For the latter
+    the newly deleted positions are the removed rows. None when that can't be
+    done: the old snapshot is gone (expired), a snapshot has equality deletes,
+    or the files to read hold more than ``max_rows`` rows.
+    """
     if old is not None and table.metadata.snapshot_by_id(old) is None:
         return None
+    before, after = _files(table, old), _files(table, new)
+    if before is None or after is None:
+        return None
+    deletes = _DeleteCache(table)
+
+    # (task, positions to take or None for all live rows, removed?) per read
+    reads: list[tuple] = []
+    for path in before.keys() | after.keys():
+        b, a = before.get(path), after.get(path)
+        if b is not None and a is not None:
+            if _delete_paths(b) == _delete_paths(a):
+                continue  # same file, same deletes
+            gone = deletes.of(a) - deletes.of(b)
+            back = deletes.of(b) - deletes.of(a)  # un-deleted (rewritten delete files)
+            if gone:
+                reads.append((a, gone, True))
+            if back:
+                reads.append((a, back, False))
+        elif b is not None:
+            reads.append((b, None, True))  # all live rows of a removed file
+        else:
+            reads.append((a, None, False))  # all live rows of an added file
+    if sum(t.file.record_count for t, _, _ in reads) > max_rows:
+        return None
+
     columns = sorted(columns)
     rows: dict[tuple, dict] = {}  # equality key -> one original row
-    before = _counts(table, columns, old, rows)
-    after = _counts(table, columns, new, rows)
-    removed = before - after
-    added = after - before
+    old_counts: Counter = Counter()
+    new_counts: Counter = Counter()
+    for task, positions, removed in reads:
+        data = _rows_at(table, task, columns, positions, deletes)
+        (old_counts if removed else new_counts).update(_counts(data, columns, rows))
+    gone_rows, came_rows = old_counts - new_counts, new_counts - old_counts
+    removed_files = len({t.file.file_path for t, _, r in reads if r})
+    added_files = len({t.file.file_path for t, _, r in reads if not r})
     return ContentDiff(
         tuple(columns),
-        tuple(rows[key] for key, n in removed.items() for _ in range(n)),
-        tuple(rows[key] for key, n in added.items() for _ in range(n)),
+        tuple(rows[key] for key, n in gone_rows.items() for _ in range(n)),
+        tuple(rows[key] for key, n in came_rows.items() for _ in range(n)),
+        (removed_files, added_files),
     )
 
 
-def _counts(table: Table, columns: list[str], snapshot_id: int | None, rows: dict) -> Counter:
+def _files(table: Table, snapshot_id: int | None) -> dict | None:
+    """Scan tasks of a snapshot by data file path, or None with equality deletes."""
     if snapshot_id is None:
-        return Counter()
-    data = table.scan(snapshot_id=snapshot_id, selected_fields=tuple(columns)).to_arrow()
+        return {}
+    tasks = list(table.scan(snapshot_id=snapshot_id).plan_files())
+    if any(d.content == DataFileContent.EQUALITY_DELETES for t in tasks for d in t.delete_files):
+        return None
+    return {t.file.file_path: t for t in tasks}
+
+
+def _delete_paths(task) -> frozenset[str]:
+    return frozenset(d.file_path for d in task.delete_files)
+
+
+class _DeleteCache:
+    """Deleted positions per data file, reading each delete file once.
+
+    pyiceberg attaches every delete file of a partition to each of its tasks;
+    a delete file (or deletion vector blob) names the data file it applies to.
+    """
+
+    def __init__(self, table: Table):
+        self.table = table
+        self._read: dict[str, dict] = {}
+
+    def of(self, task) -> set[int]:
+        positions: set[int] = set()
+        for delete_file in task.delete_files:
+            if delete_file.file_path not in self._read:
+                self._read[delete_file.file_path] = _read_deletes(self.table.io, delete_file)
+            hits = self._read[delete_file.file_path].get(task.file.file_path)
+            if hits is not None:
+                positions.update(hits.to_pylist())
+        return positions
+
+
+def _rows_at(table: Table, task, columns: list[str], positions, deletes: "_DeleteCache") -> pa.Table:
+    """Rows of one data file: those at ``positions``, or all live ones if None."""
+    schema = table.schema().select(*columns)
+    raw = ArrowScan(table.metadata, table.io, schema, AlwaysTrue()).to_table([FileScanTask(task.file)])
+    if positions is None:
+        positions = set(range(raw.num_rows)) - deletes.of(task)
+    return raw.take(pa.array(sorted(positions), pa.int64()))
+
+
+def _counts(data: pa.Table, columns: list[str], rows: dict) -> Counter:
     counts: Counter = Counter()
     for row in data.select(columns).to_pylist():
         key = tuple(_key(row[c]) for c in columns)

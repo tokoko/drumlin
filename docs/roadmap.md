@@ -279,6 +279,15 @@ be unioned, each term gets its own, tighter region.
 
 ## Completeness gating
 
+*Built in stage 5:* `drumlin.source(as_of=...)` with snapshot- and
+table-property providers, `complete_on`, has-data and as-of readiness,
+pending state with release on readiness changes, never-retract, and as-of
+propagation. *Stage 5.1:* as-of found without `sources=`, from the
+table's `drumlin.as-of-source` property or the `drumlin.as-of` convention. Still open from the design below: `ready.custom(fn)`;
+`plan()` predicting held values (it only knows them after computing);
+type-2 open-end filling; the type-2 consistency check on the as-of; and an
+explicit `ready=` override for inputs bound to the key.
+
 **Goal.** Don't write output for a key value (typically a day) until every
 input that feeds it is ready for it. That avoids publishing incomplete days,
 and avoids computing a day twice: once against stale inputs, again when they
@@ -336,6 +345,24 @@ Dimension changes affect existing output exactly as without gating (3.2 /
   are not in later deltas).
 
 ### Type-2 sources
+
+*Built in stage 4.1, for copy-on-write writers:* range bindings from band
+joins, the file-level changed-row diff, and validity-timeline regions. The
+rest of this section (as-of, gating, filling open ends, source declarations)
+is still open. Further type-2 work:
+
+* ~~DV / merge-on-read reader~~: built in stage 4.2 (position deletes and
+  deletion vectors; equality deletes still fall back).
+* **`batch_column=` option:** detect changed rows from the loader's batch
+  stamp plus the type-2 invariant (loads only close open rows and append
+  versions), without reading old files; conservative about which columns
+  changed.
+* **Conjunctive multi-key regions** (`cid = 3 AND day >= Jan 6`), so
+  recomputes of enriched-fact models read one customer's rows, not all open
+  rows.
+* **Signed deltas for linear aggregates** (SUM, COUNT): apply
+  `facts(cid = 3, day >= Jan 6) ⋈ ΔD` with ±1 weights and merge into the
+  target by group key; IVM proper.
 
 The same as-of covers type-2 (validity-range) tables. A NULL `valid_to`
 means "still valid as of the last load", so an open row's interval is

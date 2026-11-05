@@ -609,3 +609,283 @@ branches.
   and the model doesn't append.
 
 Tests: `tests/test_delta.py`.
+
+---
+
+## Stage 4.1: type-2 dimensions (copy-on-write)
+
+### What changed for users
+
+Nothing to declare. A model that joins a fact table to a type-2 dimension on
+its validity range gets partial recomputes over exactly the affected days:
+
+```python
+VALID = (
+    (sub.col("cid") == sub.col("customer_id"))
+    & (sub.col("day") >= sub.col("valid_from"))
+    & (sub.col("valid_to").is_null() | (sub.col("day") < sub.col("valid_to")))
+)
+
+@drumlin.model("mart.daily_by_segment")
+def daily_by_segment(table):
+    return (table("raw.orders").join(table("raw.customers_history"), on=VALID)
+            .group_by("day", "segment").agg(sub.f.sum(sub.col("amount")).alias("revenue")))
+```
+
+Customer 3 moving to another segment on Jan 6 (an SCD2 load: close the open
+row, add a new one, copy-on-write):
+
+```
+partitions mart.daily_by_segment  raw.customers_history changed: …; 1 row(s) removed, 2 added in the
+                                  4 column(s) the model reads (3 changed file(s) read);
+                                  recomputing day in >= 2026-01-06 (from validity, …)
+```
+
+API changes:
+
+* `plan.Band(lo, hi, hi_inclusive)`: a new kind of binding in
+  `partition_keys`, next to column names:
+  `{"day": {"raw.orders": "day", "raw.customers_history": Band("valid_from", "valid_to", False)}}`.
+* `Range.hi = None` means unbounded (`>= 2026-01-06`).
+* `content_diff(table, columns, old, new, max_rows)` now diffs **only the
+  data files that differ** between the snapshots. `ContentDiff.files` =
+  (removed, added) files read. `content_diff_max_rows` counts the rows of
+  those files, not the whole table, so large tables with small changes now
+  qualify. Merge-on-read tables (delete files present) fall back.
+* `drumlin.validity.band_region(diff, band)` and `overlap_filter(band, region)`.
+
+### Range bindings (from the plan)
+
+A join condition with conjuncts `k >= lo` and `k < hi` (or `<=`, optionally
+`hi IS NULL OR k < hi`, in either operand order), where `lo` and `hi` are
+columns of one read on the other side than `k`, binds that read to `k`
+through `Band(lo, hi)`. Output rows with `k = v` depend only on its rows
+whose range contains `v`. A strict lower bound is treated as inclusive, and a
+missing NULL check as open-ended; both only widen regions. Inner joins and
+the preserved side of left/right joins qualify, like column bindings.
+
+### Changed rows (copy-on-write)
+
+Iceberg metadata says which files a copy-on-write load replaced, not which
+rows changed in them. drumlin reads the removed and the added files, only
+the columns the model uses, and diffs them as multisets. Rows the writer
+merely copied cancel out. The cost is at most the writer's own rewrite: cheap
+when the dimension is clustered by its key, large when updates are
+scattered. A compaction in between cancels out too.
+
+### From changed rows to changed days
+
+The union of the changed rows' ranges would be far too wide: closing
+`(3, A, Jan 1, NULL)` into `(3, A, Jan 1, Jan 6)` plus `(3, B, Jan 6, NULL)`
+changes nothing before Jan 6. drumlin compares **what is valid** instead: the
+key axis is cut at every range endpoint into points and the open pieces
+between them, and for each piece the multiset of non-range columns valid
+there is compared between removed and added rows. Pieces that differ form
+the region. For dates and integers the open pieces are exact (`[b+1, next)`,
+and empty between adjacent values), and adjacent pieces merge:
+
+| change | region |
+|---|---|
+| A → B on Jan 6 | `>= 2026-01-06` |
+| retroactive A → C for Jan 3–4, exclusive `valid_to` | `[2026-01-03, 2026-01-05)` |
+| retroactive A → C for Jan 5–6, inclusive `valid_to` | `[2026-01-05, 2026-01-06]` |
+| new customer from Jan 5 (append) | `>= 2026-01-05` |
+| new version that only changes an unread column | empty |
+
+An empty region still commits (no rows) to record the new input state, with
+the reason `no value of day is affected (from validity); recording the new
+input state only`. The next run skips.
+
+### Recompute
+
+Facts are read for the region's days. The dimension is read for rows whose
+range overlaps the region's hull (`valid_to IS NULL OR valid_to >= start`,
+and `valid_from <= end` when bounded). Output is filtered to the region, then
+overwritten. Appends to the dimension under an inner join still use the
+delta rule (3.3); aggregates and left joins use the range region, with the
+changed rows read on demand.
+
+### Limits
+
+* Every open row overlaps every recent day, so a recompute reads all current
+  dimension rows. Conjunctive regions (`cid = 3 AND day >= Jan 6`) and signed
+  deltas for linear aggregates would fix that (roadmap).
+* Detection reads rewritten files in full; DVs or a batch column would avoid
+  that (roadmap).
+
+Verified: every test compares with a from-scratch build. Mutating the overlap
+filter to drop open rows broke 5 of those comparisons, and not marking the
+open-ended piece broke 4.
+
+Tests: `tests/test_type2.py`.
+
+---
+
+## Stage 4.2: merge-on-read (deletion vectors, position deletes)
+
+### What changed for users
+
+Inputs written with merge-on-read no longer fall back to `refresh`. A type-2
+dimension maintained by Spark with v3 deletion vectors gets the same
+validity-range recomputes as a copy-on-write one (4.1):
+
+```
+partitions mart.orders_with_segment  raw.customers_history changed: 2 new snapshot(s) (append, overwrite), …;
+                                     1 row(s) removed, 2 added in the 4 column(s) the model reads
+                                     (3 changed file(s) read); recomputing day in >= 2026-01-06 (…)
+```
+
+No API change. `content_diff` handles row-level deletes; equality deletes
+still make it return None (fall back).
+
+### How changed rows are found
+
+For each data file in either snapshot:
+
+| file | rows that changed |
+|---|---|
+| only in the old snapshot | its live rows (removed) |
+| only in the new snapshot | its live rows (added) |
+| in both, same delete files | none; not read |
+| in both, deletes changed | the newly deleted positions (removed) |
+
+Deleted positions come from position-delete files and v3 deletion vectors
+alike (pyiceberg's `_read_deletes`). pyiceberg attaches every delete file
+of a partition to each data file's scan task, so positions are matched by the
+data file they reference. A data file that gained deletes is read once, to
+fetch the rows at those positions. With an SCD2 `MERGE` that closes one open
+row, that means one data file plus the new files: nothing was rewritten, so
+nothing else is read.
+
+### Test setup
+
+pyiceberg can't write v3 tables (apache/iceberg-python#1551), so
+`tests/test_merge_on_read.py` uses Spark 4.0 with Iceberg 1.11
+(`iceberg-spark-runtime-4.0_2.13`), sharing pyiceberg's SQLite catalog
+through Iceberg's JDBC catalog (`jdbc.schema-version=V0`, catalog cache off
+since pyiceberg commits too). The fact table is pyiceberg-written (v2), and
+the dimension is Spark-written (v3, merge-on-read, deletion vectors).
+Scenarios: SCD2 `MERGE` + `INSERT`; in-place `UPDATE` of an unread column
+(skip); retroactive correction via `DELETE` + `INSERT`; several merges
+between runs; `rewrite_data_files` (a `replace` that applies the deletes:
+maintenance, skipped). One Spark session per module, about 20 s startup.
+Optional dependency group `spark`; skipped without it or without a JVM.
+
+Verified: ignoring newly deleted positions breaks 4 of the 6 Spark tests
+through their from-scratch comparisons.
+
+---
+
+## Stage 5: completeness gating
+
+### What changed for users
+
+```python
+project = drumlin.Project(catalog, [revenue_by_segment], sources=[
+    drumlin.source("raw.customer_history", as_of=drumlin.as_of.snapshot_property("as-of")),
+])
+
+@drumlin.model("mart.revenue_by_segment", complete_on="day")
+def revenue_by_segment(table): ...
+```
+
+```
+== 06:00 Jan 8: orders for Jan 8 land, the dimension is still as of Jan 7
+   partitions: recomputing day in 2026-01-08 (from identity, 2 of 9 file(s))
+      holding day 2026-01-08: raw.customer_history is as of 2026-01-07
+== 07:00: nothing new
+   skip: holding day 2026-01-08
+== 09:00: the Jan 8 dimension load (customer 2 is now gov)
+   partitions: releasing day 2026-01-08: inputs now ready
+      recomputing day in >= 2026-01-08 (from pending+validity, 3 of 10 file(s))
+```
+
+New API:
+
+* `drumlin.source(name, as_of=...)`, passed as `Project(..., sources=[...])`.
+  As-of providers: `drumlin.as_of.snapshot_property(key)` (written by the
+  loader into the summaries of its commits; the most recent snapshot carrying
+  it wins, so compactions don't hide it) and
+  `drumlin.as_of.table_property(key)` (a watermark). Values are ISO dates or
+  timestamps.
+* `@drumlin.model(name, complete_on="key")`. It's a `CompileError` if the key
+  isn't one of the output's keys.
+* `Action.held`: `{value: reason}` for every value still waiting after a run.
+* Snapshot summaries of gated models carry `drumlin.pending` (held values)
+  and `drumlin.as-of` (propagated, or `"none"`).
+
+### Readiness of output value `v`, per input
+
+| input | ready when |
+|---|---|
+| has an as-of: declared, or `drumlin.as-of` from a gated drumlin model upstream | `v <= as_of` |
+| bound to the key by a column, no as-of | rows with that value exist (exact: the key column is read, filtered) |
+| otherwise (unbound or range-bound, no as-of) | no information: doesn't gate |
+
+### Behavior
+
+* **Hold.** After computing, rows for values some input isn't ready for are
+  left out of the write, and whatever was published for those values before
+  stays untouched (`overwrite_filter` excludes them). They're recorded as
+  pending.
+* **Release.** Every run checks pending values. One that became ready is
+  recomputed even with no data change, e.g. an identical dimension reload
+  with a newer as-of. The release joins the change region (`from pending+…`).
+* **Never retract.** If an as-of moves backwards (a re-issued load), days
+  already published keep their rows; recomputed days that aren't ready are
+  held, not overwritten.
+* **No append mode** for gated models: rows held back from a delta wouldn't
+  be in later deltas. Partition recompute along the gating key is used
+  instead (the key is required to be a key, so that always applies).
+* **Propagation.** A gated model writes `drumlin.as-of` = the minimum as-of
+  of its inputs, but only when every input feeding the key has one, and below
+  the earliest pending value. Otherwise it writes `"none"`. A `has_data`
+  input can't vouch for completeness, so it rules out a claim. Downstream
+  models pick it up automatically.
+
+### Verified
+
+Twelve tests (`tests/test_gating.py`), each comparing published rows with a
+from-scratch build restricted to ready days. Three mutations were each caught:
+never withholding rows (5 failures), never releasing pending values (3), and
+overwriting held days' published rows (1).
+
+Walkthrough: `examples/stage5_gating.py`.
+
+---
+
+## Stage 5.1: inferring where the as-of lives
+
+### What changed for users
+
+`sources=` is now an optional override. An input's as-of is found, most
+explicit first:
+
+1. a `drumlin.source(name, as_of=...)` passed to the Project;
+2. the table's own property **`drumlin.as-of-source`**, set once by its
+   owner: `"snapshot-property:<key>"` (a key the loader writes into each
+   commit's summary) or `"table-property:<key>"` (a watermark property);
+3. the **convention**: `drumlin.as-of` in the input's snapshot summaries, which
+   drumlin models write and any loader can adopt.
+
+```python
+catalog.create_table("raw.customer_history", schema=...,
+                     properties={"drumlin.as-of-source": "snapshot-property:as-of"})
+project = drumlin.Project(catalog, [revenue_by_segment])   # no sources=
+```
+
+With the descriptor on the table, the knowledge lives with the table's owner,
+in the catalog, and every project reading the table uses it. An unknown
+descriptor format is a `ValueError` naming the table.
+
+### Why only explicit metadata
+
+The as-of value can't be inferred from data, and guessing it (from commit
+times, say) would fail by publishing incomplete days. All three routes read
+metadata someone wrote on purpose. They fail in the holding direction: a
+loader that stops updating its as-of leaves days visibly held
+(`holding day …: raw.customer_history is as of …`), never silently published.
+
+Tests: 5 more in `tests/test_gating.py` (the convention key, both descriptor
+kinds including propagation without `sources=`, override precedence, invalid
+descriptor). The walkthrough `examples/stage5_gating.py` uses the descriptor.

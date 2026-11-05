@@ -16,6 +16,8 @@ from pyiceberg.table.snapshots import Operation, ancestors_of
 
 FINGERPRINT_KEY = "drumlin.fingerprint"
 INPUTS_KEY = "drumlin.inputs"
+PENDING_KEY = "drumlin.pending"
+AS_OF_KEY = "drumlin.as-of"
 
 
 @dataclass(frozen=True)
@@ -23,12 +25,23 @@ class ModelState:
     fingerprint: str
     # input table name -> snapshot id it was read at (None = table was empty)
     inputs: dict[str, int | None]
+    # gated models only: key values held back, and the as-of the output can claim
+    gated: bool = False
+    pending: frozenset = frozenset()
+    as_of: object = None
 
     def to_properties(self) -> dict[str, str]:
-        return {
+        from drumlin.gating import encode, show
+
+        props = {
             FINGERPRINT_KEY: self.fingerprint,
             INPUTS_KEY: json.dumps(self.inputs, sort_keys=True),
         }
+        if self.gated:
+            props[PENDING_KEY] = encode(self.pending)
+            # "none" (not absent) so readers don't fall back to an older snapshot's value
+            props[AS_OF_KEY] = show(self.as_of) if self.as_of is not None else "none"
+        return props
 
     @classmethod
     def from_table(cls, table: Table) -> ModelState | None:
@@ -38,9 +51,13 @@ class ModelState:
         props = snapshot.summary.additional_properties
         if FINGERPRINT_KEY not in props:
             return None
+        from drumlin.gating import decode
+
         return cls(
             fingerprint=props[FINGERPRINT_KEY],
             inputs=json.loads(props.get(INPUTS_KEY, "{}")),
+            gated=PENDING_KEY in props,
+            pending=frozenset(decode(props[PENDING_KEY])) if PENDING_KEY in props else frozenset(),
         )
 
 

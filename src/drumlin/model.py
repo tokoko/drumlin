@@ -20,6 +20,9 @@ ModelFn = Callable[[TableResolver], "sub.DataFrame | stp.Plan"]
 class Model:
     name: str
     build: ModelFn
+    # output key whose values are only written once every input feeding them
+    # is ready (see drumlin.gating)
+    complete_on: str | None = None
 
     def __call__(self, table: TableResolver) -> stp.Plan:
         result = self.build(table)
@@ -33,7 +36,7 @@ class Model:
         )
 
 
-def model(name: str) -> Callable[[ModelFn], Model]:
+def model(name: str, *, complete_on: str | None = None) -> Callable[[ModelFn], Model]:
     """Declare a model that materializes into the Iceberg table ``name``.
 
     ::
@@ -41,12 +44,15 @@ def model(name: str) -> Callable[[ModelFn], Model]:
         @drumlin.model("mart.big_orders")
         def big_orders(table):
             return table("raw.orders").filter(sub.col("amount") > 100.0)
+
+    ``complete_on``: an output key (typically a day). Rows for a value of it
+    are held back until every input feeding that value is ready for it.
     """
     if name.count(".") != 1:
         raise ValueError(f"model name must look like 'namespace.table', got {name!r}")
 
     def decorator(fn: ModelFn) -> Model:
-        return Model(name=name, build=fn)
+        return Model(name=name, build=fn, complete_on=complete_on)
 
     return decorator
 
@@ -70,3 +76,4 @@ class CompiledModel:
     partition_keys: dict[str, dict[str, str]] = field(default_factory=dict)
     # input table -> columns the result can depend on (None = all)
     used_columns: dict[str, set[str] | None] = field(default_factory=dict)
+    complete_on: str | None = None

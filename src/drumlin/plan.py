@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+from dataclasses import dataclass
 
 from google.protobuf.message import Message
 from substrait import algebra_pb2 as stalg
@@ -124,7 +125,7 @@ def _expression_kinds(msg: Message):
             yield from _expression_kinds(item)
 
 
-def partition_keys(plan: stp.Plan) -> dict[str, dict[str, str]]:
+def partition_keys(plan: stp.Plan) -> dict[str, dict[str, "str | Band"]]:
     """Output columns that partition the computation, with the input column
     each one is bound to in each input table.
 
@@ -140,6 +141,9 @@ def partition_keys(plan: stp.Plan) -> dict[str, dict[str, str]]:
     ``a = b`` makes the two columns interchangeable: each is bound wherever
     either was. Outer joins only keep bindings on their preserved side's
     columns. UNION combines the bindings of each output column's branches.
+    A band join condition ``lo <= k AND (hi IS NULL OR k < hi)``, with ``lo``
+    and ``hi`` from one input, binds that input through a ``Band``: output
+    rows with ``k = v`` depend only on its rows whose range contains ``v``.
     Window functions, subqueries and limits keep nothing.
     """
     if len(plan.relations) != 1 or not plan.relations[0].HasField("root"):
@@ -160,6 +164,20 @@ def partition_keys(plan: stp.Plan) -> dict[str, dict[str, str]]:
         if binding:
             keys[name] = binding
     return keys
+
+
+@dataclass(frozen=True)
+class Band:
+    """A binding through a validity range: output rows with key ``v`` depend
+    only on rows of the input with ``lo <= v`` and ``v < hi`` (``<=`` when
+    ``hi_inclusive``); a NULL ``hi`` means open-ended."""
+
+    lo: str
+    hi: str
+    hi_inclusive: bool
+
+    def __str__(self) -> str:
+        return f"[{self.lo}, {self.hi}{']' if self.hi_inclusive else ')'}"
 
 
 # A column of one read occurrence: (occurrence index, column name). Reading
@@ -206,7 +224,7 @@ class _TraceContext:
         }
         self.occurrences: list[str] = []  # occurrence index -> table name
 
-    def per_table(self, bound: set) -> dict[str, str]:
+    def per_table(self, bound: set) -> dict[str, "str | Band"]:
         """Bindings by table: a table counts as bound only when every one of
         its occurrences is bound, all to the same column."""
         result: dict[str, str] = {}
@@ -286,6 +304,7 @@ class _TraceContext:
         n_left = len(left[0])
         equate_left, equate_right = _EQUATING_SIDES[join.type]
         joined = list(origins)
+        band_preserved: set = set()
         if join.HasField("expression"):
             for a, b in self._equalities(join.expression):
                 if (a < n_left) == (b < n_left):
@@ -294,12 +313,25 @@ class _TraceContext:
                 for i in (a, b):
                     if (equate_left and i < n_left) or (equate_right and i >= n_left):
                         joined[i] = joined[i] | merged
+            for k, lo, hi, inclusive in self._bands(join.expression):
+                if (lo < n_left) != (hi < n_left) or (k < n_left) == (lo < n_left):
+                    continue  # the range must come from the other side than the key
+                if not ((equate_left and k < n_left) or (equate_right and k >= n_left)):
+                    continue
+                lo_cols, hi_cols = origins[lo], origins[hi]
+                occs = {o for o, _ in lo_cols} & {o for o, _ in hi_cols}
+                if len(lo_cols) != 1 or len(hi_cols) != 1 or len(occs) != 1:
+                    continue
+                [(occ, lo_col)], [(_, hi_col)] = lo_cols, hi_cols
+                pair = (occ, Band(lo_col, hi_col, inclusive))
+                joined[k] = joined[k] | {pair}
+                band_preserved.add(pair)
         # An outer side's fields can be NULL-padded; they bind nothing.
         if join.type in (_JOIN.JOIN_TYPE_LEFT, _JOIN.JOIN_TYPE_OUTER):
             joined[n_left:] = [frozenset()] * (len(joined) - n_left)
         if join.type in (_JOIN.JOIN_TYPE_RIGHT, _JOIN.JOIN_TYPE_OUTER):
             joined[:n_left] = [frozenset()] * n_left
-        preserved = left[1] | right[1]
+        preserved = left[1] | right[1] | band_preserved
         if self._non_local(join):
             preserved = set()
         keep_left, keep_right = _OUTPUT_SIDES[join.type]
@@ -320,6 +352,72 @@ class _TraceContext:
             a, b = (_field_index(x) for x in args)
             if a is not None and b is not None:
                 yield a, b
+
+    def _conjuncts(self, expr: stalg.Expression):
+        if expr.WhichOneof("rex_type") == "scalar_function":
+            fn = expr.scalar_function
+            if self.functions.get(fn.function_reference) == "and":
+                for a in fn.arguments:
+                    if a.HasField("value"):
+                        yield from self._conjuncts(a.value)
+                return
+        yield expr
+
+    def _comparison(self, expr: stalg.Expression):
+        """(smaller field, larger field, strict) for ``a <= b``-like comparisons
+        of two bare fields, normalized so the first is the smaller side."""
+        if expr.WhichOneof("rex_type") != "scalar_function":
+            return None
+        fn = expr.scalar_function
+        name = self.functions.get(fn.function_reference)
+        args = [a.value for a in fn.arguments if a.HasField("value")]
+        if name not in ("lt", "lte", "gt", "gte") or len(args) != 2:
+            return None
+        a, b = (_field_index(x) for x in args)
+        if a is None or b is None:
+            return None
+        if name in ("gt", "gte"):
+            a, b = b, a
+        return a, b, name in ("lt", "gt")
+
+    def _bands(self, expr: stalg.Expression):
+        """(key, lo, hi, hi_inclusive) for conjunct pairs ``key >= lo`` and
+        ``key < hi`` (or ``<=``, optionally ``hi IS NULL OR ...``). A strict
+        lower bound is treated as inclusive and an upper bound without NULL
+        handling as open-ended on NULL: both only widen the regions derived
+        from it, which is safe."""
+        lowers, uppers = [], []
+        for c in self._conjuncts(expr):
+            comparisons = [self._comparison(c)]
+            if c.WhichOneof("rex_type") == "scalar_function" and self.functions.get(
+                c.scalar_function.function_reference
+            ) == "or":
+                # hi IS NULL OR key < hi
+                args = [a.value for a in c.scalar_function.arguments if a.HasField("value")]
+                comparisons = [self._comparison(a) for a in args]
+                nulls = {self._is_null_field(a) for a in args} - {None}
+                comparisons = [x for x in comparisons if x is not None and x[1] in nulls]
+                if len(comparisons) != 1 or len(args) != 2:
+                    continue
+            for cmp in comparisons:
+                if cmp is None:
+                    continue
+                small, big, strict = cmp
+                lowers.append((big, small))  # key=big >= lo=small
+                uppers.append((small, big, not strict))  # key=small <(=) hi=big
+        for k, lo in lowers:
+            for k2, hi, inclusive in uppers:
+                if k == k2 and lo != hi:
+                    yield k, lo, hi, inclusive
+
+    def _is_null_field(self, expr: stalg.Expression) -> int | None:
+        if expr.WhichOneof("rex_type") != "scalar_function":
+            return None
+        fn = expr.scalar_function
+        args = [a.value for a in fn.arguments if a.HasField("value")]
+        if self.functions.get(fn.function_reference) != "is_null" or len(args) != 1:
+            return None
+        return _field_index(args[0])
 
     def _non_local(self, rel_inner: Message) -> bool:
         return any(k in _NON_LOCAL_EXPRESSIONS for k in _expression_kinds(rel_inner))
