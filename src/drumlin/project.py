@@ -1,0 +1,508 @@
+"""A project: a set of models plus the catalog they read from and write to."""
+
+from __future__ import annotations
+
+import warnings
+from collections.abc import Iterable
+from dataclasses import dataclass, field
+from typing import Literal
+
+import pyarrow as pa
+from pyiceberg.expressions import AlwaysTrue
+import substrait.dataframe as sub
+from pyiceberg.catalog import Catalog
+from pyiceberg.exceptions import NoSuchTableError
+from pyiceberg.table import Table
+
+from drumlin.engine import DataFusionEngine, plain_type
+from drumlin.model import CompiledModel, Model
+from drumlin.partitions import (
+    KeyRegion,
+    changed_files,
+    files_matching,
+    key_region,
+    partition_fields_on,
+)
+from drumlin.delta import appendable
+from drumlin.delta import terms as delta_terms
+from drumlin.content import ContentDiff, content_diff, records
+from drumlin.plan import (
+    fingerprint,
+    output_schema,
+    partition_keys,
+    read_tables,
+    row_local,
+    used_columns,
+)
+from drumlin.state import ModelState, diff_input, snapshot_id
+from drumlin.types import iceberg_to_named_struct
+
+
+class CompileError(Exception):
+    pass
+
+
+@dataclass(frozen=True)
+class PartitionChange:
+    """What to recompute: output rows with ``target_column`` in ``region``.
+
+    ``source_columns`` maps each input the key is bound in to its column; those
+    inputs are read only where that column is in ``region``, every other input
+    is read in full. ``region`` is None in plan() output when it depends on an
+    upstream model that hasn't run yet. ``files`` is (input files read, total
+    input files), across all inputs.
+    """
+
+    target_column: str
+    source_columns: dict[str, str]
+    region: KeyRegion | None
+    files: tuple[int, int] | None = None
+
+    @property
+    def source_column(self) -> str:
+        """The bound input column, for single-input models."""
+        [column] = set(self.source_columns.values())
+        return column
+
+    def describe(self) -> str:
+        if self.region is None:
+            return f"region of {self.target_column} changed upstream (known after it runs)"
+        how = "+".join(sorted(self.region.sources)) or "metadata"
+        touched = f", {self.files[0]} of {self.files[1]} file(s)" if self.files else ""
+        return f"recomputing {self.target_column} in {self.region.describe()} (from {how}{touched})"
+
+
+@dataclass
+class Action:
+    """What run() does (or plan() would do) to one model, and why.
+
+    kind:
+        create   target doesn't exist; build it in full
+        refresh  recompute in full and overwrite the target
+        append   process only rows appended to the input, append the result
+        partitions  recompute only the changed partitions, replace them in the target
+        skip     nothing to do
+    """
+
+    model: str
+    kind: Literal["create", "refresh", "append", "partitions", "skip"]
+    reasons: list[str] = field(default_factory=list)
+    # input name -> (from snapshot exclusive, to snapshot inclusive) to read
+    inputs: dict[str, tuple[int | None, int | None]] = field(default_factory=dict)
+    partitions: PartitionChange | None = None
+
+    def __str__(self) -> str:
+        why = "; ".join(self.reasons)
+        if self.kind == "skip":
+            why = f"up to date ({why})" if why else "up to date"
+        return f"{self.kind:<10} {self.model:<28} {why}"
+
+
+class Project:
+    def __init__(
+        self,
+        catalog: Catalog,
+        models: Iterable[Model],
+        engine=None,
+        max_recompute_fraction: float = 0.8,
+        content_diff_max_rows: int = 100_000,
+    ):
+        """``max_recompute_fraction``: when the changed region still touches more
+        than this fraction of an input's files, recompute in full instead.
+
+        ``content_diff_max_rows``: inputs changed by anything but appends are
+        diffed row by row (on the columns the model reads) when both snapshots
+        have at most this many rows. 0 disables it."""
+        self.max_recompute_fraction = max_recompute_fraction
+        self.content_diff_max_rows = content_diff_max_rows
+        self.catalog = catalog
+        self.models = {m.name: m for m in models}
+        self.engine = engine or DataFusionEngine()
+
+    # -- compile ---------------------------------------------------------
+
+    def compile(self) -> dict[str, CompiledModel]:
+        """Compile every model to a Substrait plan, in dependency order."""
+        compiled: dict[str, CompiledModel] = {}
+        in_progress: list[str] = []
+
+        def compile_one(name: str) -> CompiledModel:
+            if name in compiled:
+                return compiled[name]
+            if name in in_progress:
+                cycle = " -> ".join([*in_progress[in_progress.index(name):], name])
+                raise CompileError(f"dependency cycle: {cycle}")
+            in_progress.append(name)
+
+            def table(ref: str) -> sub.DataFrame:
+                if ref in self.models:
+                    schema = compile_one(ref).schema
+                else:
+                    schema = iceberg_to_named_struct(self._load_source(ref, name).schema())
+                return sub.read_named_table(ref.split("."), schema)
+
+            plan = self.models[name](table)
+            inputs = read_tables(plan)
+            # The plan is the source of truth for dependencies. Upstream models
+            # it reads must be compiled first, even if the resolver wasn't used.
+            for dep in inputs:
+                if dep in self.models:
+                    compile_one(dep)
+            in_progress.pop()
+            local, why_not = row_local(plan)
+            delta_ok, why_not_delta = appendable(plan)
+            compiled[name] = CompiledModel(
+                name=name,
+                plan=plan,
+                fingerprint=fingerprint(plan),
+                inputs=inputs,
+                schema=output_schema(plan),
+                row_local=local,
+                not_row_local_because=why_not,
+                appendable=delta_ok,
+                not_appendable_because=why_not_delta,
+                partition_keys=partition_keys(plan),
+                used_columns=used_columns(plan),
+            )
+            return compiled[name]
+
+        for name in self.models:
+            compile_one(name)
+        return compiled
+
+    # -- plan / run ------------------------------------------------------
+
+    def plan(self) -> list[Action]:
+        """What `run` would do right now, and why. Changes nothing."""
+        compiled = self.compile()
+        actions: list[Action] = []
+        upstream: dict[str, str] = {}
+        for cm in compiled.values():
+            action = self._decide(cm, upstream)
+            upstream[cm.name] = action.kind
+            actions.append(action)
+        return actions
+
+    def run(self) -> list[Action]:
+        """Bring every model up to date with its plan and its inputs."""
+        compiled = self.compile()
+        actions: list[Action] = []
+        for cm in compiled.values():
+            # Upstream models have already been written at this point, so the
+            # decision is made from their real new snapshots.
+            action = self._decide(cm, upstream={})
+            if action.kind != "skip":
+                self._materialize(cm, action)
+            actions.append(action)
+        return actions
+
+    def _decide(self, cm: CompiledModel, upstream: dict[str, str]) -> Action:
+        """Decide what to do with one model.
+
+        ``upstream`` holds planned kinds for models that plan() hasn't really
+        run; run() passes it empty because upstream writes have happened.
+        """
+        full = {name: (None, self._current_snapshot(name)) for name in cm.inputs}
+        target = self._try_load(cm.name)
+        if target is None:
+            return Action(cm.name, "create", ["target table does not exist"], full)
+        state = ModelState.from_table(target)
+        if state is None:
+            return Action(cm.name, "refresh", ["target has no drumlin state"], full)
+
+        reasons: list[str] = []
+        notes: list[str] = []
+        # True while every change seen so far is "rows were appended"
+        only_appends = True
+        # False once a change rules out anything narrower than a full refresh
+        narrowable = True
+        # changed inputs -> (recorded snapshot, current snapshot)
+        incremental: dict[str, tuple[int | None, int | None]] = {}
+        # every input -> (recorded, current); unchanged inputs read as empty deltas
+        ranges: dict[str, tuple[int | None, int | None]] = {}
+        # changed inputs that were diffed row by row
+        content: dict[str, ContentDiff] = {}
+        if state.fingerprint != cm.fingerprint:
+            reasons.append(f"plan changed ({state.fingerprint} -> {cm.fingerprint})")
+            only_appends = narrowable = False
+
+        for name in cm.inputs:
+            recorded = state.inputs.get(name)
+            planned = upstream.get(name)
+            if planned in ("create", "refresh"):
+                reasons.append(f"upstream {name} will be rebuilt")
+                only_appends = narrowable = False
+                continue
+            if planned in ("append", "partitions"):
+                verb = "appended to" if planned == "append" else "partially recomputed"
+                reasons.append(f"upstream {name} will be {verb}")
+                only_appends = only_appends and planned == "append"
+                incremental[name] = ranges[name] = (recorded, None)
+                continue
+            table = self.catalog.load_table(name)
+            diff = diff_input(table, recorded)
+            ranges[name] = (recorded, diff.current)
+            if diff.changed and not diff.appends_only:
+                cd = self._content_diff(cm, name, table, recorded, diff.current)
+                if cd is not None and cd.unchanged:
+                    notes.append(f"{name}: {diff.detail}; {cd.describe()}")
+                    continue
+                if cd is not None:
+                    # the diff names exactly which rows changed: no history needed
+                    reasons.append(f"{name} changed: {diff.detail}; {cd.describe()}")
+                    only_appends = False
+                    incremental[name] = (recorded, diff.current)
+                    content[name] = cd
+                    continue
+            if diff.changed:
+                reasons.append(f"{name} changed: {diff.detail}")
+                only_appends = only_appends and diff.appends_only
+                narrowable = narrowable and diff.in_history
+                incremental[name] = (recorded, diff.current)
+            elif diff.detail:
+                notes.append(f"{name}: {diff.detail}")
+
+        if not reasons:
+            return Action(cm.name, "skip", notes)
+        if only_appends and cm.appendable:
+            return Action(cm.name, "append", reasons, ranges)
+        if not narrowable:
+            return Action(cm.name, "refresh", reasons, full)
+
+        change, why_not = self._changed_partitions(cm, incremental, upstream, ranges, content)
+        if change is not None:
+            reasons.append(change.describe())
+            pinned = {n: (None, end) for n, (_, end) in ranges.items()}
+            return Action(cm.name, "partitions", reasons, pinned, change)
+        if only_appends:
+            why_not = f"{cm.not_appendable_because}, and {why_not}"
+        reasons.append(f"recomputing in full because {why_not}")
+        return Action(cm.name, "refresh", reasons, full)
+
+    def _changed_partitions(
+        self,
+        cm: CompiledModel,
+        incremental: dict,
+        planned_upstream: dict[str, str],
+        ranges: dict,
+        content: dict[str, ContentDiff],
+    ) -> tuple[PartitionChange | None, str]:
+        """The narrowest key region to recompute, or why there is none.
+
+        A key qualifies when it is bound in every *changed* input; unchanged
+        inputs it isn't bound in are read in full.
+        """
+        if not cm.partition_keys:
+            return None, "no input column partitions the plan's computation"
+        changed = list(incremental)
+        usable = {
+            out: binding for out, binding in cm.partition_keys.items()
+            if all(name in binding for name in changed)
+        }
+        if not usable:
+            keys = "; ".join(f"{out} (bound in {', '.join(b)})" for out, b in cm.partition_keys.items())
+            return None, f"no key is bound in every changed input ({', '.join(changed)}); keys: {keys}"
+        tables = {name: self.catalog.load_table(name) for name in cm.inputs}
+
+        if any(name in planned_upstream for name in changed):
+            # Only promise a narrow recompute when partition metadata will
+            # support it; column stats might narrow it too, but can't be
+            # predicted before the upstream model has written its files.
+            for out, binding in usable.items():
+                if all(partition_fields_on(tables[n], binding[n]) for n in changed):
+                    return PartitionChange(out, binding, None), ""
+            names = ", ".join(n for n in changed if n in planned_upstream)
+            return None, (
+                f"{names} isn't partitioned on any key column (column stats may "
+                "still narrow this once it has run)"
+            )
+
+        files = {}
+        for name in changed:
+            if name in content:
+                continue
+            since, until = incremental[name]
+            files[name] = changed_files(tables[name], since, until)
+            if files[name] is None:
+                return None, f"the history of {name} since the last build can't be read"
+
+        best: PartitionChange | None = None
+        for out, binding in usable.items():
+            regions = [
+                KeyRegion(frozenset(content[n].values(binding[n])), (), frozenset({"diff"}))
+                if n in content
+                else key_region(tables[n], binding[n], files[n])
+                for n in changed
+            ]
+            if any(r is None for r in regions):
+                continue
+            region = KeyRegion.union(regions)
+            # Cost: files read across all inputs. Inputs the key isn't bound
+            # in are read in full.
+            touched, total = 0, 0
+            for name in cm.inputs:
+                row_filter = region.filter(binding[name]) if name in binding else AlwaysTrue()
+                m, t = files_matching(tables[name], ranges[name][1], row_filter)
+                touched, total = touched + m, total + t
+            change = PartitionChange(out, binding, region, (touched, total))
+            if best is None or touched < best.files[0]:
+                best = change
+        if best is None:
+            keys = ", ".join(usable)
+            return None, f"no metadata of {', '.join(changed)} bounds the changed values of: {keys}"
+        matching, total = best.files
+        if total and matching > self.max_recompute_fraction * total:
+            inputs = ", ".join(cm.inputs)
+            return None, (
+                f"the narrowest changed region ({best.target_column} in "
+                f"{best.region.describe()}) still touches {matching} of {total} file(s) of {inputs}"
+            )
+        return best, ""
+
+    def _materialize(self, cm: CompiledModel, action: Action) -> None:
+        pinned = {name: end for name, (_, end) in action.inputs.items()}
+        if action.kind == "append":
+            result = self._appended_rows(cm, action)
+        else:
+            inputs: dict[str, pa.Table] = {}
+            for name, (_, end) in action.inputs.items():
+                table = self.catalog.load_table(name)
+                if end is None:
+                    inputs[name] = _empty(table)
+                elif action.kind == "partitions" and name in action.partitions.source_columns:
+                    change = action.partitions
+                    row_filter = change.region.filter(change.source_columns[name])
+                    inputs[name] = table.scan(snapshot_id=end, row_filter=row_filter).to_arrow()
+                else:
+                    inputs[name] = table.scan(snapshot_id=end).to_arrow()
+            result = self.engine.execute(cm.plan, inputs)
+        if action.kind == "partitions":
+            # Inputs the key isn't bound in were read in full, so the result can
+            # hold rows outside the region; those must not be written.
+            result = result.filter(action.partitions.region.arrow_filter(action.partitions.target_column))
+        state = ModelState(fingerprint=cm.fingerprint, inputs=pinned)
+
+        target = self._try_load(cm.name)
+        if action.kind == "append":
+            target.append(result, snapshot_properties=state.to_properties())
+            return
+        if action.kind == "partitions":
+            with warnings.catch_warnings():
+                # A partition new to the target has no rows to replace; expected.
+                warnings.filterwarnings("ignore", "Delete operation did not match any records")
+                target.overwrite(
+                    result,
+                    overwrite_filter=action.partitions.region.filter(
+                        action.partitions.target_column
+                    ),
+                    snapshot_properties=state.to_properties(),
+                )
+            return
+
+        if target is not None and not _same_columns(target, result.schema):
+            # An incompatible output schema means the table is dropped and
+            # recreated. Breaking-change handling comes later.
+            self.catalog.drop_table(cm.name)
+            target = None
+        if target is None:
+            namespace = cm.name.split(".")[0]
+            self.catalog.create_namespace_if_not_exists(namespace)
+            target = self._create_target(cm, result.schema)
+        if target.current_snapshot() is None:
+            target.append(result, snapshot_properties=state.to_properties())
+        else:
+            target.overwrite(result, snapshot_properties=state.to_properties())
+
+    def _appended_rows(self, cm: CompiledModel, action: Action) -> pa.Table:
+        """New output rows for appended inputs, by the delta rule (drumlin.delta)."""
+        changed = {n for n, (start, end) in action.inputs.items() if start != end}
+        cache: dict[tuple[str, str], pa.Table] = {}
+
+        def contents(name: str, which: str) -> pa.Table:
+            if (name, which) not in cache:
+                table = self.catalog.load_table(name)
+                start, end = action.inputs[name]
+                if which == "delta":
+                    data = table.incremental_append_scan(
+                        from_snapshot_id_exclusive=start, to_snapshot_id_inclusive=end
+                    ).to_arrow()
+                else:
+                    at = end if which == "new" else start
+                    data = _empty(table) if at is None else table.scan(snapshot_id=at).to_arrow()
+                cache[(name, which)] = data
+            return cache[(name, which)]
+
+        results = [
+            self.engine.execute(term.plan, {reg: contents(t, which) for reg, (t, which) in term.reads.items()})
+            for term in delta_terms(cm.plan, changed)
+        ]
+        if not results:
+            # nothing appended anywhere: commit an empty append to advance the state
+            return _empty(self.catalog.load_table(cm.name))
+        return pa.concat_tables(results, promote_options="permissive")
+
+    def _content_diff(
+        self, cm: CompiledModel, name: str, table: Table, old: int | None, new: int | None
+    ) -> ContentDiff | None:
+        """Row-level diff of a small input on the columns ``cm`` reads, or None
+        when the input is too big (or its old snapshot is gone)."""
+        sizes = (records(table, old), records(table, new))
+        if any(n is None or n > self.content_diff_max_rows for n in sizes):
+            return None
+        columns = cm.used_columns.get(name)
+        if columns is None:
+            columns = table.schema().column_names
+        return content_diff(table, list(columns), old, new)
+
+    def _create_target(self, cm: CompiledModel, schema: pa.Schema) -> Table:
+        """Create the target, partitioned like its input on every key column.
+
+        Each partition field of the input whose source column is a partition
+        key is mirrored onto the matching output column, with the same
+        transform. That keeps the next model downstream able to recompute
+        regions from partition metadata instead of falling back to stats.
+        """
+        target = self.catalog.create_table(cm.name, schema=schema)
+        mirrored: dict = {}
+        for out, binding in cm.partition_keys.items():
+            for name, column in binding.items():
+                source = self._try_load(name)
+                for pf in partition_fields_on(source, column) if source is not None else []:
+                    mirrored[(out, str(pf.transform))] = (out, pf.transform)
+        mirrored = list(mirrored.values())
+        if mirrored:
+            with target.update_spec() as spec:
+                for out, transform in mirrored:
+                    spec.add_field(out, transform)
+        return target
+
+    # -- helpers ---------------------------------------------------------
+
+    def _try_load(self, name: str) -> Table | None:
+        try:
+            return self.catalog.load_table(name)
+        except NoSuchTableError:
+            return None
+
+    def _current_snapshot(self, name: str) -> int | None:
+        table = self._try_load(name)
+        return snapshot_id(table) if table is not None else None
+
+    def _load_source(self, name: str, referenced_by: str) -> Table:
+        table = self._try_load(name)
+        if table is None:
+            raise CompileError(
+                f"model {referenced_by!r} reads {name!r}, which is neither a model "
+                "nor an existing table in the catalog"
+            )
+        return table
+
+
+def _empty(table: Table) -> pa.Table:
+    return table.schema().as_arrow().empty_table()
+
+
+def _same_columns(table: Table, schema: pa.Schema) -> bool:
+    existing = [(f.name, plain_type(f.type)) for f in table.schema().as_arrow()]
+    incoming = [(f.name, plain_type(f.type)) for f in schema]
+    return existing == incoming
