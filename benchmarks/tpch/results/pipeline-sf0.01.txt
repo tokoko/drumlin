@@ -1,0 +1,30 @@
+generating TPC-H sf=0.01 ...
+cycle 1: day 1998-07-31: +9 orders / +40 lineitems
+cycle 2: day 1998-08-01: +5 orders / +13 lineitems; corrected 10 lineitems of 1998-07-31
+cycle 3: day 1998-08-02: +7 orders / +31 lineitems; corrected 5 lineitems of 1998-08-01
+done in 91.6s
+
+refresh=pipeline sf=0.01 cycles=3
+query  runs     = rebuild  ≈ DuckDB  read   why not narrower (last cycle)
+Q1    C P P P  yes       yes        57%   
+Q2    C - - -  yes       yes         0%   
+Q3    C R R R  yes       yes       100%   the narrowest changed region (l_orderkey in [4678, 55205]) still touches 181 of 185 file(s) of tpch.
+Q4    C R R R  yes       yes       100%   no key is bound in every changed input (tpch.orders, tpch.lineitem); keys: o_orderpriority (bound in
+Q5    C R R R  yes       yes       100%   no key is bound in every changed input (tpch.orders, tpch.lineitem); keys: n_name (bound in tpch.nat
+Q6    C R R R  yes       yes       100%   no input column partitions the plan's computation
+Q7    C R R R  yes       yes       100%   no input column partitions the plan's computation
+Q8    C R R R  yes       yes       100%   no input column partitions the plan's computation
+Q9    C R R R  yes       yes       100%   no key is bound in every changed input (tpch.lineitem, tpch.orders); keys: nation (bound in tpch.nat
+Q10   C R R R  yes       yes       100%   no key is bound in every changed input (tpch.orders, tpch.lineitem); keys: c_custkey (bound in tpch.
+Q11   C - - -  yes       yes         0%   
+Q12   C R R R  yes       yes       100%   no key is bound in every changed input (tpch.orders, tpch.lineitem); keys: l_shipmode (bound in tpch
+Q13   C R R R  yes       yes       100%   it contains an aggregate relation, and no input column partitions the plan's computation
+Q14   C R R R  yes       yes       100%   no input column partitions the plan's computation
+Q15   C R R R  yes       yes       100%   no key is bound in every changed input (tpch.lineitem); keys: s_suppkey (bound in tpch.supplier); s_
+Q16   C - - -  yes       yes         0%   
+Q17   C R R R  yes       yes       100%   no input column partitions the plan's computation
+Q18   C R R R  yes       yes       100%   the narrowest changed region (o_orderkey in [4678, 55205]) still touches 181 of 185 file(s) of tpch.
+Q19   C R R R  yes       yes       100%   no input column partitions the plan's computation
+Q20   C R R R  yes       yes       100%   no key is bound in every changed input (tpch.lineitem); keys: s_name (bound in tpch.supplier); s_add
+Q21   C R R R  yes       yes       100%   no key is bound in every changed input (tpch.lineitem, tpch.orders); keys: s_name (bound in tpch.sup
+Q22   C R R R  yes       yes       100%   it contains an aggregate relation, and no input column partitions the plan's computation

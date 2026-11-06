@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import time
 import warnings
 from collections.abc import Iterable
 from dataclasses import dataclass, field
@@ -16,7 +17,8 @@ from pyiceberg.exceptions import NoSuchTableError
 from pyiceberg.table import Table
 
 from drumlin import gating, history, open_end
-from drumlin.engine import DataFusionEngine, plain_type
+from drumlin.engine import DataFusionEngine, normalize, plain_type
+from drumlin.sql import plan_sql
 from drumlin.collapse import collapse
 from drumlin.writers import IcebergWriter
 from drumlin.model import CompiledModel, Model
@@ -43,7 +45,7 @@ from drumlin.plan import (
     used_columns,
 )
 from drumlin.state import ModelState, diff_input, snapshot_id
-from drumlin.types import iceberg_to_named_struct
+from drumlin.types import arrow_to_named_struct, iceberg_to_named_struct, named_struct_to_arrow
 
 
 class CompileError(Exception):
@@ -105,6 +107,8 @@ class Action:
     partitions: PartitionChange | None = None
     # gated models, after run(): key values held back, with the reason
     held: dict = field(default_factory=dict)
+    # after run(): how long deciding and materializing took
+    seconds: float = 0.0
 
     def __str__(self) -> str:
         why = "; ".join(self.reasons)
@@ -172,7 +176,12 @@ class Project:
                     schema = iceberg_to_named_struct(self._load_source(ref, name).schema())
                 return sub.read_named_table(ref.split("."), schema)
 
-            plan = self.models[name](table)
+            model = self.models[name]
+            arrow_schema = None
+            if model.sql is not None:
+                plan, arrow_schema = plan_sql(model, lambda ref: self._arrow_schema(ref, name, compile_one))
+            else:
+                plan = model(table)
             inputs = read_tables(plan)
             # The plan is the source of truth for dependencies. Upstream models
             # it reads must be compiled first, even if the resolver wasn't used.
@@ -183,7 +192,7 @@ class Project:
             local, why_not = row_local(plan)
             delta_ok, why_not_delta = appendable(plan)
             spec = self.models[name].history
-            query_schema = output_schema(plan)
+            query_schema = _output_schema(plan, arrow_schema)
             if spec is not None:
                 _check_history(name, spec, self.models[name].complete_on, query_schema)
             compiled[name] = CompiledModel(
@@ -237,9 +246,11 @@ class Project:
         for cm in compiled.values():
             # Upstream models have already been written at this point, so the
             # decision is made from their real new snapshots.
+            started = time.perf_counter()
             action = self._decide(cm, upstream={})
             if action.kind != "skip":
                 self._materialize(cm, action)
+            action.seconds = time.perf_counter() - started
             actions.append(action)
         return actions
 
@@ -571,6 +582,15 @@ class Project:
             values.append(value)
         return min(values) if values else None
 
+    def _arrow_schema(self, ref: str, referenced_by: str, compile_one) -> pa.Schema | None:
+        """What a SQL model sees of ``ref``: a model's output, or a catalog table."""
+        if ref in self.models:
+            return named_struct_to_arrow(compile_one(ref).schema)
+        table = self._try_load(ref)
+        if table is None:
+            return None
+        return normalize(table.schema().as_arrow().empty_table()).schema
+
     # -- open ends ---------------------------------------------------------
 
     def _open_ends(self, cm: CompiledModel) -> dict:
@@ -803,6 +823,16 @@ class Project:
                 "nor an existing table in the catalog"
             )
         return table
+
+
+def _output_schema(plan, arrow_schema: pa.Schema | None):
+    """The plan's output schema. For SQL models, the Arrow schema DataFusion
+    planned is authoritative: substrait-python can't infer types of functions
+    it doesn't know, and may return an empty type instead of failing (which
+    later crashes plan building on it)."""
+    if arrow_schema is not None:
+        return arrow_to_named_struct(arrow_schema)
+    return output_schema(plan)
 
 
 def _combined(*parts: str) -> str:

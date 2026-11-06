@@ -5,6 +5,7 @@ from __future__ import annotations
 import pyarrow as pa
 from datafusion import SessionContext
 from datafusion.substrait import Consumer, Serde
+from substrait import algebra_pb2 as stalg
 from substrait import plan_pb2 as stp
 
 
@@ -21,10 +22,52 @@ class DataFusionEngine:
             batches = table.to_batches() or [pa.RecordBatch.from_pylist([], schema=table.schema)]
             ctx.register_record_batches(name, [batches])
         logical = Consumer.from_substrait_plan(
-            ctx, Serde.deserialize_bytes(plan.SerializeToString())
+            ctx, Serde.deserialize_bytes(explicit_read_filters(plan).SerializeToString())
         )
         result = ctx.create_dataframe_from_logical_plan(logical).to_arrow_table()
         return normalize(result)
+
+
+def explicit_read_filters(plan: stp.Plan) -> stp.Plan:
+    """The plan with every ``ReadRel.filter`` made an explicit FilterRel.
+
+    Optimizers push predicates into scans (``ReadRel.filter``, which Substrait
+    says must be applied). DataFusion's consumer hands them to the table
+    provider as scan filters, and an in-memory table doesn't apply them, so
+    the predicate silently disappears. Moving it out keeps the plan's meaning
+    on any provider: read all base columns, filter (the predicate refers to
+    the base schema), then project back to what the read output.
+    """
+    out = stp.Plan()
+    out.CopyFrom(plan)
+
+    def visit(msg):
+        if isinstance(msg, stalg.Rel) and msg.WhichOneof("rel_type") == "read" and msg.read.HasField("filter"):
+            read = msg.read
+            outputs = (
+                [item.field for item in read.projection.select.struct_items]
+                if read.HasField("projection") else list(range(len(read.base_schema.names)))
+            )
+            if read.common.HasField("emit"):
+                outputs = [outputs[i] for i in read.common.emit.output_mapping]
+            bare = stalg.ReadRel()
+            bare.CopyFrom(read)
+            bare.ClearField("filter")
+            bare.ClearField("projection")
+            bare.ClearField("common")
+            filtered = stalg.Rel(filter=stalg.FilterRel(input=stalg.Rel(read=bare), condition=read.filter))
+            project = stalg.ProjectRel(input=filtered)
+            project.common.emit.output_mapping.extend(outputs)
+            msg.CopyFrom(stalg.Rel(project=project))
+            return
+        for field, value in msg.ListFields():
+            if field.message_type is None or (field.is_repeated and field.message_type.GetOptions().map_entry):
+                continue
+            for item in value if field.is_repeated else [value]:
+                visit(item)
+
+    visit(out)
+    return out
 
 
 def plain_type(t: pa.DataType) -> pa.DataType:

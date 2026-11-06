@@ -1,0 +1,1014 @@
+{
+ "1": [
+  {
+   "cycle": "initial",
+   "kind": "create",
+   "files_read": 83,
+   "files_total": 83,
+   "rows_written": 4,
+   "seconds": 0.22,
+   "correct": true,
+   "duckdb": true,
+   "why": "target table does not exist"
+  },
+  {
+   "cycle": "cycle 1",
+   "kind": "refresh",
+   "files_read": 119,
+   "files_total": 119,
+   "rows_written": 4,
+   "seconds": 1.245,
+   "correct": true,
+   "duckdb": true,
+   "why": "recomputing in full because the narrowest changed region (l_returnflag in 'A', 'N', 'R') still touches 119 of 119 file(s) of tpch.lineitem"
+  },
+  {
+   "cycle": "cycle 2",
+   "kind": "refresh",
+   "files_read": 150,
+   "files_total": 150,
+   "rows_written": 4,
+   "seconds": 1.294,
+   "correct": true,
+   "duckdb": true,
+   "why": "recomputing in full because the narrowest changed region (l_returnflag in 'A', 'N', 'R') still touches 150 of 150 file(s) of tpch.lineitem"
+  },
+  {
+   "cycle": "cycle 3",
+   "kind": "refresh",
+   "files_read": 181,
+   "files_total": 181,
+   "rows_written": 4,
+   "seconds": 2.056,
+   "correct": true,
+   "duckdb": true,
+   "why": "recomputing in full because the narrowest changed region (l_returnflag in 'A', 'N', 'R') still touches 181 of 181 file(s) of tpch.lineitem"
+  }
+ ],
+ "2": [
+  {
+   "cycle": "initial",
+   "kind": "create",
+   "files_read": 5,
+   "files_total": 5,
+   "rows_written": 4,
+   "seconds": 0.089,
+   "correct": true,
+   "duckdb": true,
+   "why": "target table does not exist"
+  },
+  {
+   "cycle": "cycle 1",
+   "kind": "skip",
+   "files_read": 0,
+   "files_total": 5,
+   "rows_written": 4,
+   "seconds": 0.018,
+   "correct": true,
+   "duckdb": true,
+   "why": ""
+  },
+  {
+   "cycle": "cycle 2",
+   "kind": "skip",
+   "files_read": 0,
+   "files_total": 5,
+   "rows_written": 4,
+   "seconds": 0.018,
+   "correct": true,
+   "duckdb": true,
+   "why": ""
+  },
+  {
+   "cycle": "cycle 3",
+   "kind": "skip",
+   "files_read": 0,
+   "files_total": 5,
+   "rows_written": 4,
+   "seconds": 0.043,
+   "correct": true,
+   "duckdb": true,
+   "why": ""
+  }
+ ],
+ "3": [
+  {
+   "cycle": "initial",
+   "kind": "create",
+   "files_read": 164,
+   "files_total": 164,
+   "rows_written": 138,
+   "seconds": 0.345,
+   "correct": true,
+   "duckdb": true,
+   "why": "target table does not exist"
+  },
+  {
+   "cycle": "cycle 1",
+   "kind": "refresh",
+   "files_read": 215,
+   "files_total": 215,
+   "rows_written": 138,
+   "seconds": 1.443,
+   "correct": true,
+   "duckdb": true,
+   "why": "recomputing in full because the narrowest changed region (l_orderkey in 10945, 13476, 1377, 14660, 18145, +25 more values) still touches 215 of 215 file(s) of tpch.customer, tpch.orders, tpch.lineitem"
+  },
+  {
+   "cycle": "cycle 2",
+   "kind": "refresh",
+   "files_read": 261,
+   "files_total": 261,
+   "rows_written": 138,
+   "seconds": 1.682,
+   "correct": true,
+   "duckdb": true,
+   "why": "recomputing in full because the narrowest changed region (l_orderkey in 11138, 12322, 14853, 16037, 18338, +25 more values) still touches 214 of 261 file(s) of tpch.customer, tpch.orders, tpch.lineitem"
+  },
+  {
+   "cycle": "cycle 3",
+   "kind": "partitions",
+   "files_read": 217,
+   "files_total": 306,
+   "rows_written": 0,
+   "seconds": 2.031,
+   "correct": true,
+   "duckdb": true,
+   "why": "recomputing l_orderkey in 12515, 13699, 16230, 17414, 19715, +25 more values (from diff, 217 of 306 file(s))"
+  }
+ ],
+ "4": [
+  {
+   "cycle": "initial",
+   "kind": "create",
+   "files_read": 163,
+   "files_total": 163,
+   "rows_written": 5,
+   "seconds": 0.301,
+   "correct": true,
+   "duckdb": true,
+   "why": "target table does not exist"
+  },
+  {
+   "cycle": "cycle 1",
+   "kind": "refresh",
+   "files_read": 214,
+   "files_total": 214,
+   "rows_written": 5,
+   "seconds": 1.241,
+   "correct": true,
+   "duckdb": true,
+   "why": "recomputing in full because no key is bound in every changed input (tpch.orders, tpch.lineitem); keys: o_orderpriority (bound in tpch.orders)"
+  },
+  {
+   "cycle": "cycle 2",
+   "kind": "refresh",
+   "files_read": 260,
+   "files_total": 260,
+   "rows_written": 5,
+   "seconds": 1.401,
+   "correct": true,
+   "duckdb": true,
+   "why": "recomputing in full because no key is bound in every changed input (tpch.orders, tpch.lineitem); keys: o_orderpriority (bound in tpch.orders)"
+  },
+  {
+   "cycle": "cycle 3",
+   "kind": "refresh",
+   "files_read": 305,
+   "files_total": 305,
+   "rows_written": 5,
+   "seconds": 1.62,
+   "correct": true,
+   "duckdb": true,
+   "why": "recomputing in full because no key is bound in every changed input (tpch.orders, tpch.lineitem); keys: o_orderpriority (bound in tpch.orders)"
+  }
+ ],
+ "5": [
+  {
+   "cycle": "initial",
+   "kind": "create",
+   "files_read": 167,
+   "files_total": 167,
+   "rows_written": 5,
+   "seconds": 0.341,
+   "correct": true,
+   "duckdb": true,
+   "why": "target table does not exist"
+  },
+  {
+   "cycle": "cycle 1",
+   "kind": "refresh",
+   "files_read": 218,
+   "files_total": 218,
+   "rows_written": 5,
+   "seconds": 1.319,
+   "correct": true,
+   "duckdb": true,
+   "why": "recomputing in full because no key is bound in every changed input (tpch.orders, tpch.lineitem); keys: n_name (bound in tpch.nation)"
+  },
+  {
+   "cycle": "cycle 2",
+   "kind": "refresh",
+   "files_read": 264,
+   "files_total": 264,
+   "rows_written": 5,
+   "seconds": 1.433,
+   "correct": true,
+   "duckdb": true,
+   "why": "recomputing in full because no key is bound in every changed input (tpch.orders, tpch.lineitem); keys: n_name (bound in tpch.nation)"
+  },
+  {
+   "cycle": "cycle 3",
+   "kind": "refresh",
+   "files_read": 309,
+   "files_total": 309,
+   "rows_written": 5,
+   "seconds": 1.678,
+   "correct": true,
+   "duckdb": true,
+   "why": "recomputing in full because no key is bound in every changed input (tpch.orders, tpch.lineitem); keys: n_name (bound in tpch.nation)"
+  }
+ ],
+ "6": [
+  {
+   "cycle": "initial",
+   "kind": "create",
+   "files_read": 83,
+   "files_total": 83,
+   "rows_written": 1,
+   "seconds": 0.181,
+   "correct": true,
+   "duckdb": true,
+   "why": "target table does not exist"
+  },
+  {
+   "cycle": "cycle 1",
+   "kind": "refresh",
+   "files_read": 119,
+   "files_total": 119,
+   "rows_written": 1,
+   "seconds": 1.028,
+   "correct": true,
+   "duckdb": true,
+   "why": "recomputing in full because no input column partitions the plan's computation"
+  },
+  {
+   "cycle": "cycle 2",
+   "kind": "refresh",
+   "files_read": 150,
+   "files_total": 150,
+   "rows_written": 1,
+   "seconds": 1.218,
+   "correct": true,
+   "duckdb": true,
+   "why": "recomputing in full because no input column partitions the plan's computation"
+  },
+  {
+   "cycle": "cycle 3",
+   "kind": "refresh",
+   "files_read": 181,
+   "files_total": 181,
+   "rows_written": 1,
+   "seconds": 1.364,
+   "correct": true,
+   "duckdb": true,
+   "why": "recomputing in full because no input column partitions the plan's computation"
+  }
+ ],
+ "7": [
+  {
+   "cycle": "initial",
+   "kind": "create",
+   "files_read": 166,
+   "files_total": 166,
+   "rows_written": 4,
+   "seconds": 0.337,
+   "correct": true,
+   "duckdb": true,
+   "why": "target table does not exist"
+  },
+  {
+   "cycle": "cycle 1",
+   "kind": "refresh",
+   "files_read": 217,
+   "files_total": 217,
+   "rows_written": 4,
+   "seconds": 1.415,
+   "correct": true,
+   "duckdb": true,
+   "why": "recomputing in full because no input column partitions the plan's computation"
+  },
+  {
+   "cycle": "cycle 2",
+   "kind": "refresh",
+   "files_read": 263,
+   "files_total": 263,
+   "rows_written": 4,
+   "seconds": 1.478,
+   "correct": true,
+   "duckdb": true,
+   "why": "recomputing in full because no input column partitions the plan's computation"
+  },
+  {
+   "cycle": "cycle 3",
+   "kind": "refresh",
+   "files_read": 308,
+   "files_total": 308,
+   "rows_written": 4,
+   "seconds": 1.943,
+   "correct": true,
+   "duckdb": true,
+   "why": "recomputing in full because no input column partitions the plan's computation"
+  }
+ ],
+ "8": [
+  {
+   "cycle": "initial",
+   "kind": "create",
+   "files_read": 168,
+   "files_total": 168,
+   "rows_written": 2,
+   "seconds": 0.35,
+   "correct": true,
+   "duckdb": true,
+   "why": "target table does not exist"
+  },
+  {
+   "cycle": "cycle 1",
+   "kind": "refresh",
+   "files_read": 219,
+   "files_total": 219,
+   "rows_written": 2,
+   "seconds": 1.33,
+   "correct": true,
+   "duckdb": true,
+   "why": "recomputing in full because no input column partitions the plan's computation"
+  },
+  {
+   "cycle": "cycle 2",
+   "kind": "refresh",
+   "files_read": 265,
+   "files_total": 265,
+   "rows_written": 2,
+   "seconds": 1.427,
+   "correct": true,
+   "duckdb": true,
+   "why": "recomputing in full because no input column partitions the plan's computation"
+  },
+  {
+   "cycle": "cycle 3",
+   "kind": "refresh",
+   "files_read": 310,
+   "files_total": 310,
+   "rows_written": 2,
+   "seconds": 1.714,
+   "correct": true,
+   "duckdb": true,
+   "why": "recomputing in full because no input column partitions the plan's computation"
+  }
+ ],
+ "9": [
+  {
+   "cycle": "initial",
+   "kind": "create",
+   "files_read": 167,
+   "files_total": 167,
+   "rows_written": 173,
+   "seconds": 0.356,
+   "correct": true,
+   "duckdb": true,
+   "why": "target table does not exist"
+  },
+  {
+   "cycle": "cycle 1",
+   "kind": "refresh",
+   "files_read": 218,
+   "files_total": 218,
+   "rows_written": 173,
+   "seconds": 1.412,
+   "correct": true,
+   "duckdb": true,
+   "why": "recomputing in full because no key is bound in every changed input (tpch.lineitem, tpch.orders); keys: nation (bound in tpch.nation)"
+  },
+  {
+   "cycle": "cycle 2",
+   "kind": "refresh",
+   "files_read": 264,
+   "files_total": 264,
+   "rows_written": 173,
+   "seconds": 1.7,
+   "correct": true,
+   "duckdb": true,
+   "why": "recomputing in full because no key is bound in every changed input (tpch.lineitem, tpch.orders); keys: nation (bound in tpch.nation)"
+  },
+  {
+   "cycle": "cycle 3",
+   "kind": "refresh",
+   "files_read": 309,
+   "files_total": 309,
+   "rows_written": 173,
+   "seconds": 1.869,
+   "correct": true,
+   "duckdb": true,
+   "why": "recomputing in full because no key is bound in every changed input (tpch.lineitem, tpch.orders); keys: nation (bound in tpch.nation)"
+  }
+ ],
+ "10": [
+  {
+   "cycle": "initial",
+   "kind": "create",
+   "files_read": 165,
+   "files_total": 165,
+   "rows_written": 399,
+   "seconds": 0.331,
+   "correct": true,
+   "duckdb": true,
+   "why": "target table does not exist"
+  },
+  {
+   "cycle": "cycle 1",
+   "kind": "refresh",
+   "files_read": 216,
+   "files_total": 216,
+   "rows_written": 399,
+   "seconds": 1.704,
+   "correct": true,
+   "duckdb": true,
+   "why": "recomputing in full because no key is bound in every changed input (tpch.orders, tpch.lineitem); keys: c_custkey (bound in tpch.customer, tpch.orders); c_name (bound in tpch.customer); c_acctbal (bound in tpch.customer); n_name (bound in tpch.nation); c_address (bound in tpch.customer); c_phone (bound in tpch.customer); c_comment (bound in tpch.customer)"
+  },
+  {
+   "cycle": "cycle 2",
+   "kind": "refresh",
+   "files_read": 262,
+   "files_total": 262,
+   "rows_written": 399,
+   "seconds": 1.375,
+   "correct": true,
+   "duckdb": true,
+   "why": "recomputing in full because no key is bound in every changed input (tpch.orders, tpch.lineitem); keys: c_custkey (bound in tpch.customer, tpch.orders); c_name (bound in tpch.customer); c_acctbal (bound in tpch.customer); n_name (bound in tpch.nation); c_address (bound in tpch.customer); c_phone (bound in tpch.customer); c_comment (bound in tpch.customer)"
+  },
+  {
+   "cycle": "cycle 3",
+   "kind": "refresh",
+   "files_read": 307,
+   "files_total": 307,
+   "rows_written": 399,
+   "seconds": 1.55,
+   "correct": true,
+   "duckdb": true,
+   "why": "recomputing in full because no key is bound in every changed input (tpch.orders, tpch.lineitem); keys: c_custkey (bound in tpch.customer, tpch.orders); c_name (bound in tpch.customer); c_acctbal (bound in tpch.customer); n_name (bound in tpch.nation); c_address (bound in tpch.customer); c_phone (bound in tpch.customer); c_comment (bound in tpch.customer)"
+  }
+ ],
+ "11": [
+  {
+   "cycle": "initial",
+   "kind": "create",
+   "files_read": 3,
+   "files_total": 3,
+   "rows_written": 359,
+   "seconds": 0.06,
+   "correct": true,
+   "duckdb": true,
+   "why": "target table does not exist"
+  },
+  {
+   "cycle": "cycle 1",
+   "kind": "skip",
+   "files_read": 0,
+   "files_total": 3,
+   "rows_written": 359,
+   "seconds": 0.027,
+   "correct": true,
+   "duckdb": true,
+   "why": ""
+  },
+  {
+   "cycle": "cycle 2",
+   "kind": "skip",
+   "files_read": 0,
+   "files_total": 3,
+   "rows_written": 359,
+   "seconds": 0.011,
+   "correct": true,
+   "duckdb": true,
+   "why": ""
+  },
+  {
+   "cycle": "cycle 3",
+   "kind": "skip",
+   "files_read": 0,
+   "files_total": 3,
+   "rows_written": 359,
+   "seconds": 0.015,
+   "correct": true,
+   "duckdb": true,
+   "why": ""
+  }
+ ],
+ "12": [
+  {
+   "cycle": "initial",
+   "kind": "create",
+   "files_read": 163,
+   "files_total": 163,
+   "rows_written": 2,
+   "seconds": 0.293,
+   "correct": true,
+   "duckdb": true,
+   "why": "target table does not exist"
+  },
+  {
+   "cycle": "cycle 1",
+   "kind": "refresh",
+   "files_read": 214,
+   "files_total": 214,
+   "rows_written": 2,
+   "seconds": 1.301,
+   "correct": true,
+   "duckdb": true,
+   "why": "recomputing in full because no key is bound in every changed input (tpch.orders, tpch.lineitem); keys: l_shipmode (bound in tpch.lineitem)"
+  },
+  {
+   "cycle": "cycle 2",
+   "kind": "refresh",
+   "files_read": 260,
+   "files_total": 260,
+   "rows_written": 2,
+   "seconds": 1.366,
+   "correct": true,
+   "duckdb": true,
+   "why": "recomputing in full because no key is bound in every changed input (tpch.orders, tpch.lineitem); keys: l_shipmode (bound in tpch.lineitem)"
+  },
+  {
+   "cycle": "cycle 3",
+   "kind": "refresh",
+   "files_read": 305,
+   "files_total": 305,
+   "rows_written": 2,
+   "seconds": 1.776,
+   "correct": true,
+   "duckdb": true,
+   "why": "recomputing in full because no key is bound in every changed input (tpch.orders, tpch.lineitem); keys: l_shipmode (bound in tpch.lineitem)"
+  }
+ ],
+ "13": [
+  {
+   "cycle": "initial",
+   "kind": "create",
+   "files_read": 81,
+   "files_total": 81,
+   "rows_written": 32,
+   "seconds": 0.152,
+   "correct": true,
+   "duckdb": true,
+   "why": "target table does not exist"
+  },
+  {
+   "cycle": "cycle 1",
+   "kind": "refresh",
+   "files_read": 96,
+   "files_total": 96,
+   "rows_written": 33,
+   "seconds": 0.392,
+   "correct": true,
+   "duckdb": true,
+   "why": "recomputing in full because no input column partitions the plan's computation"
+  },
+  {
+   "cycle": "cycle 2",
+   "kind": "refresh",
+   "files_read": 111,
+   "files_total": 111,
+   "rows_written": 33,
+   "seconds": 0.468,
+   "correct": true,
+   "duckdb": true,
+   "why": "recomputing in full because no input column partitions the plan's computation"
+  },
+  {
+   "cycle": "cycle 3",
+   "kind": "refresh",
+   "files_read": 125,
+   "files_total": 125,
+   "rows_written": 33,
+   "seconds": 0.439,
+   "correct": true,
+   "duckdb": true,
+   "why": "recomputing in full because no input column partitions the plan's computation"
+  }
+ ],
+ "14": [
+  {
+   "cycle": "initial",
+   "kind": "create",
+   "files_read": 84,
+   "files_total": 84,
+   "rows_written": 1,
+   "seconds": 0.218,
+   "correct": true,
+   "duckdb": true,
+   "why": "target table does not exist"
+  },
+  {
+   "cycle": "cycle 1",
+   "kind": "refresh",
+   "files_read": 120,
+   "files_total": 120,
+   "rows_written": 1,
+   "seconds": 0.96,
+   "correct": true,
+   "duckdb": true,
+   "why": "recomputing in full because no input column partitions the plan's computation"
+  },
+  {
+   "cycle": "cycle 2",
+   "kind": "refresh",
+   "files_read": 151,
+   "files_total": 151,
+   "rows_written": 1,
+   "seconds": 1.117,
+   "correct": true,
+   "duckdb": true,
+   "why": "recomputing in full because no input column partitions the plan's computation"
+  },
+  {
+   "cycle": "cycle 3",
+   "kind": "refresh",
+   "files_read": 182,
+   "files_total": 182,
+   "rows_written": 1,
+   "seconds": 1.252,
+   "correct": true,
+   "duckdb": true,
+   "why": "recomputing in full because no input column partitions the plan's computation"
+  }
+ ],
+ "15": [
+  {
+   "cycle": "initial",
+   "kind": "create",
+   "files_read": 84,
+   "files_total": 84,
+   "rows_written": 1,
+   "seconds": 0.207,
+   "correct": true,
+   "duckdb": true,
+   "why": "target table does not exist"
+  },
+  {
+   "cycle": "cycle 1",
+   "kind": "refresh",
+   "files_read": 120,
+   "files_total": 120,
+   "rows_written": 1,
+   "seconds": 1.679,
+   "correct": true,
+   "duckdb": true,
+   "why": "recomputing in full because no key is bound in every changed input (tpch.lineitem); keys: s_suppkey (bound in tpch.supplier); s_name (bound in tpch.supplier); s_address (bound in tpch.supplier); s_phone (bound in tpch.supplier)"
+  },
+  {
+   "cycle": "cycle 2",
+   "kind": "refresh",
+   "files_read": 151,
+   "files_total": 151,
+   "rows_written": 1,
+   "seconds": 1.629,
+   "correct": true,
+   "duckdb": true,
+   "why": "recomputing in full because no key is bound in every changed input (tpch.lineitem); keys: s_suppkey (bound in tpch.supplier); s_name (bound in tpch.supplier); s_address (bound in tpch.supplier); s_phone (bound in tpch.supplier)"
+  },
+  {
+   "cycle": "cycle 3",
+   "kind": "refresh",
+   "files_read": 182,
+   "files_total": 182,
+   "rows_written": 1,
+   "seconds": 2.125,
+   "correct": true,
+   "duckdb": true,
+   "why": "recomputing in full because no key is bound in every changed input (tpch.lineitem); keys: s_suppkey (bound in tpch.supplier); s_name (bound in tpch.supplier); s_address (bound in tpch.supplier); s_phone (bound in tpch.supplier)"
+  }
+ ],
+ "16": [
+  {
+   "cycle": "initial",
+   "kind": "create",
+   "files_read": 3,
+   "files_total": 3,
+   "rows_written": 296,
+   "seconds": 0.065,
+   "correct": true,
+   "duckdb": true,
+   "why": "target table does not exist"
+  },
+  {
+   "cycle": "cycle 1",
+   "kind": "skip",
+   "files_read": 0,
+   "files_total": 3,
+   "rows_written": 296,
+   "seconds": 0.021,
+   "correct": true,
+   "duckdb": true,
+   "why": ""
+  },
+  {
+   "cycle": "cycle 2",
+   "kind": "skip",
+   "files_read": 0,
+   "files_total": 3,
+   "rows_written": 296,
+   "seconds": 0.012,
+   "correct": true,
+   "duckdb": true,
+   "why": ""
+  },
+  {
+   "cycle": "cycle 3",
+   "kind": "skip",
+   "files_read": 0,
+   "files_total": 3,
+   "rows_written": 296,
+   "seconds": 0.017,
+   "correct": true,
+   "duckdb": true,
+   "why": ""
+  }
+ ],
+ "17": [
+  {
+   "cycle": "initial",
+   "kind": "create",
+   "files_read": 84,
+   "files_total": 84,
+   "rows_written": 1,
+   "seconds": 0.194,
+   "correct": true,
+   "duckdb": true,
+   "why": "target table does not exist"
+  },
+  {
+   "cycle": "cycle 1",
+   "kind": "refresh",
+   "files_read": 120,
+   "files_total": 120,
+   "rows_written": 1,
+   "seconds": 1.326,
+   "correct": true,
+   "duckdb": true,
+   "why": "recomputing in full because no input column partitions the plan's computation"
+  },
+  {
+   "cycle": "cycle 2",
+   "kind": "refresh",
+   "files_read": 151,
+   "files_total": 151,
+   "rows_written": 1,
+   "seconds": 0.969,
+   "correct": true,
+   "duckdb": true,
+   "why": "recomputing in full because no input column partitions the plan's computation"
+  },
+  {
+   "cycle": "cycle 3",
+   "kind": "refresh",
+   "files_read": 182,
+   "files_total": 182,
+   "rows_written": 1,
+   "seconds": 1.245,
+   "correct": true,
+   "duckdb": true,
+   "why": "recomputing in full because no input column partitions the plan's computation"
+  }
+ ],
+ "18": [
+  {
+   "cycle": "initial",
+   "kind": "create",
+   "files_read": 164,
+   "files_total": 164,
+   "rows_written": 2,
+   "seconds": 0.406,
+   "correct": true,
+   "duckdb": true,
+   "why": "target table does not exist"
+  },
+  {
+   "cycle": "cycle 1",
+   "kind": "refresh",
+   "files_read": 215,
+   "files_total": 215,
+   "rows_written": 2,
+   "seconds": 1.717,
+   "correct": true,
+   "duckdb": true,
+   "why": "recomputing in full because the narrowest changed region (o_orderkey in 10945, 13476, 1377, 14660, 18145, +25 more values) still touches 215 of 215 file(s) of tpch.customer, tpch.orders, tpch.lineitem"
+  },
+  {
+   "cycle": "cycle 2",
+   "kind": "refresh",
+   "files_read": 261,
+   "files_total": 261,
+   "rows_written": 2,
+   "seconds": 1.68,
+   "correct": true,
+   "duckdb": true,
+   "why": "recomputing in full because the narrowest changed region (o_orderkey in 11138, 12322, 14853, 16037, 18338, +25 more values) still touches 214 of 261 file(s) of tpch.customer, tpch.orders, tpch.lineitem"
+  },
+  {
+   "cycle": "cycle 3",
+   "kind": "partitions",
+   "files_read": 217,
+   "files_total": 306,
+   "rows_written": 0,
+   "seconds": 1.458,
+   "correct": true,
+   "duckdb": true,
+   "why": "recomputing o_orderkey in 12515, 13699, 16230, 17414, 19715, +25 more values (from diff, 217 of 306 file(s))"
+  }
+ ],
+ "19": [
+  {
+   "cycle": "initial",
+   "kind": "create",
+   "files_read": 84,
+   "files_total": 84,
+   "rows_written": 1,
+   "seconds": 0.202,
+   "correct": true,
+   "duckdb": true,
+   "why": "target table does not exist"
+  },
+  {
+   "cycle": "cycle 1",
+   "kind": "refresh",
+   "files_read": 120,
+   "files_total": 120,
+   "rows_written": 1,
+   "seconds": 1.364,
+   "correct": true,
+   "duckdb": true,
+   "why": "recomputing in full because no input column partitions the plan's computation"
+  },
+  {
+   "cycle": "cycle 2",
+   "kind": "refresh",
+   "files_read": 151,
+   "files_total": 151,
+   "rows_written": 1,
+   "seconds": 1.174,
+   "correct": true,
+   "duckdb": true,
+   "why": "recomputing in full because no input column partitions the plan's computation"
+  },
+  {
+   "cycle": "cycle 3",
+   "kind": "refresh",
+   "files_read": 182,
+   "files_total": 182,
+   "rows_written": 1,
+   "seconds": 1.589,
+   "correct": true,
+   "duckdb": true,
+   "why": "recomputing in full because no input column partitions the plan's computation"
+  }
+ ],
+ "20": [
+  {
+   "cycle": "initial",
+   "kind": "create",
+   "files_read": 87,
+   "files_total": 87,
+   "rows_written": 1,
+   "seconds": 0.23,
+   "correct": true,
+   "duckdb": true,
+   "why": "target table does not exist"
+  },
+  {
+   "cycle": "cycle 1",
+   "kind": "refresh",
+   "files_read": 123,
+   "files_total": 123,
+   "rows_written": 1,
+   "seconds": 0.97,
+   "correct": true,
+   "duckdb": true,
+   "why": "recomputing in full because no key is bound in every changed input (tpch.lineitem); keys: s_name (bound in tpch.supplier); s_address (bound in tpch.supplier)"
+  },
+  {
+   "cycle": "cycle 2",
+   "kind": "refresh",
+   "files_read": 154,
+   "files_total": 154,
+   "rows_written": 1,
+   "seconds": 1.025,
+   "correct": true,
+   "duckdb": true,
+   "why": "recomputing in full because no key is bound in every changed input (tpch.lineitem); keys: s_name (bound in tpch.supplier); s_address (bound in tpch.supplier)"
+  },
+  {
+   "cycle": "cycle 3",
+   "kind": "refresh",
+   "files_read": 185,
+   "files_total": 185,
+   "rows_written": 1,
+   "seconds": 1.309,
+   "correct": true,
+   "duckdb": true,
+   "why": "recomputing in full because no key is bound in every changed input (tpch.lineitem); keys: s_name (bound in tpch.supplier); s_address (bound in tpch.supplier)"
+  }
+ ],
+ "21": [
+  {
+   "cycle": "initial",
+   "kind": "create",
+   "files_read": 165,
+   "files_total": 165,
+   "rows_written": 1,
+   "seconds": 0.318,
+   "correct": true,
+   "duckdb": true,
+   "why": "target table does not exist"
+  },
+  {
+   "cycle": "cycle 1",
+   "kind": "refresh",
+   "files_read": 216,
+   "files_total": 216,
+   "rows_written": 1,
+   "seconds": 1.304,
+   "correct": true,
+   "duckdb": true,
+   "why": "recomputing in full because no key is bound in every changed input (tpch.lineitem, tpch.orders); keys: s_name (bound in tpch.supplier)"
+  },
+  {
+   "cycle": "cycle 2",
+   "kind": "refresh",
+   "files_read": 262,
+   "files_total": 262,
+   "rows_written": 1,
+   "seconds": 1.445,
+   "correct": true,
+   "duckdb": true,
+   "why": "recomputing in full because no key is bound in every changed input (tpch.lineitem, tpch.orders); keys: s_name (bound in tpch.supplier)"
+  },
+  {
+   "cycle": "cycle 3",
+   "kind": "refresh",
+   "files_read": 307,
+   "files_total": 307,
+   "rows_written": 1,
+   "seconds": 1.529,
+   "correct": true,
+   "duckdb": true,
+   "why": "recomputing in full because no key is bound in every changed input (tpch.lineitem, tpch.orders); keys: s_name (bound in tpch.supplier)"
+  }
+ ],
+ "22": [
+  {
+   "cycle": "initial",
+   "kind": "create",
+   "files_read": 81,
+   "files_total": 81,
+   "rows_written": 7,
+   "seconds": 0.156,
+   "correct": true,
+   "duckdb": true,
+   "why": "target table does not exist"
+  },
+  {
+   "cycle": "cycle 1",
+   "kind": "refresh",
+   "files_read": 96,
+   "files_total": 96,
+   "rows_written": 7,
+   "seconds": 0.355,
+   "correct": true,
+   "duckdb": true,
+   "why": "recomputing in full because no input column partitions the plan's computation"
+  },
+  {
+   "cycle": "cycle 2",
+   "kind": "refresh",
+   "files_read": 111,
+   "files_total": 111,
+   "rows_written": 7,
+   "seconds": 0.38,
+   "correct": true,
+   "duckdb": true,
+   "why": "recomputing in full because no input column partitions the plan's computation"
+  },
+  {
+   "cycle": "cycle 3",
+   "kind": "refresh",
+   "files_read": 125,
+   "files_total": 125,
+   "rows_written": 7,
+   "seconds": 0.484,
+   "correct": true,
+   "duckdb": true,
+   "why": "recomputing in full because no input column partitions the plan's computation"
+  }
+ ]
+}

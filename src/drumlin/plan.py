@@ -19,10 +19,33 @@ def fingerprint(plan: stp.Plan) -> str:
     the same plan and therefore the same fingerprint. The producer version is
     excluded so that upgrading substrait-python alone doesn't trigger rebuilds.
     """
-    normalized = stp.Plan()
-    normalized.CopyFrom(plan)
+    normalized = canonical(plan)
     normalized.ClearField("version")
     return hashlib.sha256(normalized.SerializeToString(deterministic=True)).hexdigest()[:16]
+
+
+def canonical(plan: stp.Plan) -> stp.Plan:
+    """A copy with extension declarations in anchor order. Producers may emit
+    them in hash-map order (DataFusion's does), which would make the same
+    query hash differently from one compile to the next."""
+    out = stp.Plan()
+    out.CopyFrom(plan)
+
+    def anchor(decl):
+        kind = decl.WhichOneof("mapping_type")
+        inner = getattr(decl, kind)
+        return (kind, getattr(inner, "function_anchor", None) or getattr(inner, "type_anchor", None)
+                or getattr(inner, "type_variation_anchor", 0))
+
+    for field, key in (("extensions", anchor),
+                       ("extension_urns", lambda u: u.extension_urn_anchor),
+                       ("extension_uris", lambda u: u.extension_uri_anchor)):
+        if not hasattr(out, field):
+            continue
+        items = sorted((type(i).FromString(i.SerializeToString()) for i in getattr(out, field)), key=key)
+        del getattr(out, field)[:]
+        getattr(out, field).extend(items)
+    return out
 
 
 def read_tables(plan: stp.Plan) -> list[str]:
@@ -241,11 +264,11 @@ class _TraceContext:
         inner = getattr(rel, kind)
 
         if kind == "read":
-            if not inner.HasField("named_table") or inner.HasField("projection"):
+            if not inner.HasField("named_table"):
                 return None
             occ = len(self.occurrences)
             self.occurrences.append(".".join(inner.named_table.names))
-            cols = [(occ, n) for n in inner.base_schema.names]
+            cols = [(occ, n) for n in read_columns(inner)]
             traced: _Trace = ([frozenset([c]) for c in cols], set(cols))
         elif kind in ("filter", "sort"):
             traced = self.trace(inner.input)
@@ -475,7 +498,7 @@ class _Usage:
 
     def _direct_width(self, kind: str, inner) -> int:
         if kind == "read":
-            return len(inner.base_schema.names)
+            return len(read_columns(inner))
         if kind in ("filter", "sort", "fetch"):
             return self.width(inner.input)
         if kind == "project":
@@ -509,9 +532,12 @@ class _Usage:
             if kind == "read":
                 if not inner.HasField("named_table"):
                     return
-                names = list(inner.base_schema.names)
-                refs = needed | _field_refs(inner.filter) | _field_refs(inner.best_effort_filter)
-                self._mark(".".join(inner.named_table.names), {names[i] for i in refs})
+                names, outputs = list(inner.base_schema.names), read_columns(inner)
+                # output fields map through the projection; read filters refer
+                # to the base schema
+                columns = {outputs[i] for i in needed}
+                columns |= {names[i] for i in _field_refs(inner.filter) | _field_refs(inner.best_effort_filter)}
+                self._mark(".".join(inner.named_table.names), columns)
             elif kind in ("filter", "sort", "fetch"):
                 self.walk(inner.input, needed | _field_refs(inner))
             elif kind == "project":
@@ -565,6 +591,15 @@ class _Usage:
 
 class _Unanalyzed(Exception):
     pass
+
+
+def read_columns(read: stalg.ReadRel) -> list[str]:
+    """The columns a read outputs, in order: its base schema, narrowed by its
+    projection mask if it has one (optimizers push column pruning into reads)."""
+    names = list(read.base_schema.names)
+    if not read.HasField("projection"):
+        return names
+    return [names[item.field] for item in read.projection.select.struct_items]
 
 
 def _field_refs(msg: Message) -> set[int]:

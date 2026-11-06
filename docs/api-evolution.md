@@ -1128,3 +1128,49 @@ match any records" when the previous build had no rows.
 Verified: 8 tests (`tests/test_open_end.py`) against from-scratch builds with
 the fill applied by hand. Mutations caught: inputs not filled (7 failures),
 as-of moves ignored (2), content diff comparing unfilled values (1).
+
+---
+
+## Stage 7: SQL models, and a TPC-H benchmark
+
+### What changed for users
+
+```python
+daily = drumlin.sql_model("mart.daily", "SELECT day, SUM(amount) AS revenue FROM orders GROUP BY day",
+                          namespace="raw")
+```
+
+`drumlin.sql_model(name, sql, namespace=None, strip_order=False,
+complete_on=None, history=None)`. DataFusion plans the SQL against the tables
+it names: Iceberg tables from the catalog, or other drumlin models, whose
+schemas a lazy catalog provider supplies on demand. The **optimized** plan
+(subqueries decorrelated into joins, columns pruned into reads) is produced
+as Substrait and is the model's plan; everything else (dependencies, keys,
+regions, delta terms, gating, histories) works on it as on a substrait-python
+plan. Bare table names are qualified with `namespace` (default: the model's
+own). `strip_order=True` drops a top-level ORDER BY / LIMIT. SQL and
+DataFrame models can read each other.
+
+`Action.seconds`: how long deciding and materializing took.
+
+### Fixed along the way
+
+The benchmark (`benchmarks/tpch`, see its README) found four bugs, all
+specific to plans DataFusion produces:
+
+* read filters silently dropped on execution, now made explicit FilterRels;
+* non-deterministic extension order making fingerprints unstable, now
+  canonicalized;
+* substrait-python inferring an empty type and a later segfault, now SQL
+  models use DataFusion's schema;
+* read projection masks unsupported in the analysis, now supported.
+
+### TPC-H, sf 0.01, 3 cycles
+
+All 22 queries equal their from-scratch rebuild every cycle, and DuckDB, under
+both TPC-H-style refreshes (RF1/RF2 spread over history) and pipeline-style
+ones (new days plus corrections). Three skip (inputs unaffected), one to two
+recompute partially, and the rest refresh: they're whole-history aggregates
+with no usable key. That's the case for signed deltas (roadmap).
+
+Tests: `tests/test_sql.py`.

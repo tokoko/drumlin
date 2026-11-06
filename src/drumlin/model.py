@@ -27,6 +27,11 @@ class Model:
     complete_on: str | None = None
     # materialize the current state as type-2 history (see drumlin.history)
     history: "SCD2 | None" = None
+    # SQL models (drumlin.sql_model): the query, where bare names resolve,
+    # and whether a top-level ORDER BY / LIMIT is dropped
+    sql: str | None = None
+    namespace: str | None = None
+    strip_order: bool = False
 
     def __call__(self, table: TableResolver) -> stp.Plan:
         result = self.build(table)

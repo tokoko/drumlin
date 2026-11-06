@@ -262,6 +262,20 @@ snapshot S" without a data commit. Otherwise it re-diffs every run.
 * substrait-python → DataFusion: a global aggregate (no grouping) fails to
   decode ("Expression must set rex_type"). Which side is at fault is
   unverified.
+* DataFusion Substrait consumer: `ReadRel.filter` (which Substrait says must
+  be applied) becomes provider scan filters, and in-memory tables don't apply
+  them, so the predicate is silently lost. Plans from DataFusion's own
+  optimizer contain such filters. drumlin works around it
+  (`engine.explicit_read_filters`).
+* DataFusion Substrait producer: extension declarations come out in a
+  non-deterministic order (anchors are stable), so the same query
+  serializes differently each time.
+* DataFusion Substrait producer: correlated subqueries
+  (`OuterReferenceColumn`) can't be produced from the unoptimized plan.
+  They can from the optimized one, which decorrelates them.
+* substrait-python `infer_plan_schema`: returns an empty type (no kind) for
+  functions it doesn't know (`COUNT(*)` in a DataFusion plan) instead of
+  failing; building a plan on that type segfaults in protobuf.
 
 ## Semi-join reduction in delta terms
 
@@ -289,7 +303,7 @@ pending state with release on readiness changes, never-retract, and as-of
 propagation. *Stage 5.1:* as-of found without `sources=`, from the
 table's `drumlin.as-of-source` property or the `drumlin.as-of` convention. Still open from the design below: `ready.custom(fn)`;
 `plan()` predicting held values (it only knows them after computing);
-type-2 open-end filling; the type-2 consistency check on the as-of; and an
+the type-2 consistency check on the as-of; and an
 explicit `ready=` override for inputs bound to the key.
 
 **Goal.** Don't write output for a key value (typically a day) until every
@@ -364,9 +378,8 @@ is still open. Further type-2 work:
 * **Conjunctive multi-key regions** (`cid = 3 AND day >= Jan 6`), so
   recomputes of enriched-fact models read one customer's rows, not all open
   rows.
-* **Signed deltas for linear aggregates** (SUM, COUNT): apply
-  `facts(cid = 3, day >= Jan 6) ⋈ ΔD` with ±1 weights and merge into the
-  target by group key; IVM proper.
+* **Signed deltas for linear aggregates:** see "Incremental aggregation"
+  below (e.g. `facts(cid = 3, day >= Jan 6) ⋈ ΔD` with ±1 weights).
 
 The same as-of covers type-2 (validity-range) tables. A NULL `valid_to`
 means "still valid as of the last load", so an open row's interval is
@@ -445,3 +458,76 @@ Built in stage 6 (`history=drumlin.scd2.snapshots/intervals`, `IcebergWriter`,
 * **Composite keys** (`key=("tenant", "id")`).
 * **Snapshot properties from DuckDB.** If DuckDB gains commit properties, a
   `DuckDBWriter` (REST catalogs) is a lighter alternative to Spark.
+
+## Incremental aggregation: signed deltas and window shifts
+
+**Why.** In the TPC-H runs (`benchmarks/tpch`), most queries are aggregates
+over the whole history with no key a change can be narrowed by, so every
+refresh cycle recomputes them in full, whether the change is spread across
+history (RF1/RF2) or confined to new days. Recompute strategies can't help
+there; maintaining the aggregate can.
+
+### Signed deltas
+
+Every changed input row carries a sign: +1 added, −1 removed (an update is
+both). drumlin already produces these: the content diff and the
+deletion-vector reader yield exactly "rows removed" and "rows added".
+
+1. Carry a sign column through the delta-rule terms (filters, projections,
+   inner joins, UNION ALL; stage 3.3). Join terms multiply their sides'
+   signs. This generalizes 3.3 from appends to any change.
+2. Aggregate the signed delta per group: `SUM(sign × x)`, `COUNT` as
+   `SUM(sign)`. `AVG` is kept as hidden `SUM` / `COUNT` columns and divided
+   on write.
+3. Merge into the target by group key: add the deltas, insert new groups,
+   and delete groups whose count reaches 0. That's a row-level update; the
+   Spark `MERGE` writer (stage 6) fits.
+4. `MIN` / `MAX` / `COUNT DISTINCT` aren't invertible. Groups touched by a −1
+   fall back to recomputing just those groups (partition machinery); inserts
+   alone can still be merged with `MIN` / `MAX`.
+
+Cost: proportional to the changed rows, wherever in history they land.
+TPC-H Q1, Q6, Q12, Q14 and Q19 become incremental as soon as single-table
+aggregates do, and more once joins carry signs. (This is incremental view
+maintenance; DBSP calls the signed collections Z-sets.)
+
+### Window shifts (rolling aggregates over the as-of)
+
+For a rolling `SUM` / `COUNT` keyed by the as-of date (e.g. trailing 7-day
+revenue, one row per day), a new as-of `D+1` produces a new row. Instead
+of recomputing it from its window (reading `window` days of input), derive
+it from the previous output row:
+
+    row(D+1) = row(D) + day(D+1) − day(D+1−window)
+
+That's sound for the same reason signed deltas are: the difference between
+consecutive rows is a delta computed from inputs only, and the stored
+output is its running total. What's new is that the base is the
+**neighboring** row along the time key, not the row itself. drumlin would
+derive this strategy from the plan: `SUM` / `COUNT` (and `AVG` via both) over
+a `RANGE` window, or the equivalent fan-out-and-group, on the as-of/date
+key. It pays off for long windows (e.g. 365 days); for short ones, reading
+the window is cheap.
+
+It needs the signed-delta half for corrections: a late change to day `X`
+alters rows `X … X+window−1` that are already stored, which absorb a
+fanned-out signed delta. Changes to days after the as-of are held (gating)
+until the as-of reaches them.
+
+| event | maintenance |
+|---|---|
+| as-of moves to `D+1` | new row via the shift |
+| correction to day `X` ≤ as-of | fan-out signed delta into rows `X … min(X+window−1, as-of)` |
+| change to a day after the as-of | held; picked up when the as-of reaches it |
+
+Out of scope unless windows are long *and* hot: pre-accumulating partial
+sums for unreleased days (each source day adds to all `window` rows it
+belongs to, so a released row is already complete). It reads only the new
+day, but needs hidden state for unreleased rows.
+
+Not maintainable this way: `ROWS` frames (one insert shifts every later
+frame), and windows relative to `current_date` rather than the as-of (the
+result changes with no input change to detect).
+
+Order: signed deltas first (corrections need them anyway, and they cover
+most of TPC-H), then the window shift.

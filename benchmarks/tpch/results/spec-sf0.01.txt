@@ -1,0 +1,30 @@
+generating TPC-H sf=0.01 ...
+cycle 1: RF1 +16 orders / +64 lineitems, RF2 -14 orders
+cycle 2: RF1 +15 orders / +54 lineitems, RF2 -15 orders
+cycle 3: RF1 +15 orders / +53 lineitems, RF2 -15 orders
+done in 169.9s
+
+refresh=spec sf=0.01 cycles=3
+query  runs     = rebuild  ≈ DuckDB  read   why not narrower (last cycle)
+Q1    C R R R  yes       yes       100%   the narrowest changed region (l_returnflag in 'A', 'N', 'R') still touches 181 of 181 file(s) of tpc
+Q2    C - - -  yes       yes         0%   
+Q3    C R R P  yes       yes        89%   
+Q4    C R R R  yes       yes       100%   no key is bound in every changed input (tpch.orders, tpch.lineitem); keys: o_orderpriority (bound in
+Q5    C R R R  yes       yes       100%   no key is bound in every changed input (tpch.orders, tpch.lineitem); keys: n_name (bound in tpch.nat
+Q6    C R R R  yes       yes       100%   no input column partitions the plan's computation
+Q7    C R R R  yes       yes       100%   no input column partitions the plan's computation
+Q8    C R R R  yes       yes       100%   no input column partitions the plan's computation
+Q9    C R R R  yes       yes       100%   no key is bound in every changed input (tpch.lineitem, tpch.orders); keys: nation (bound in tpch.nat
+Q10   C R R R  yes       yes       100%   no key is bound in every changed input (tpch.orders, tpch.lineitem); keys: c_custkey (bound in tpch.
+Q11   C - - -  yes       yes         0%   
+Q12   C R R R  yes       yes       100%   no key is bound in every changed input (tpch.orders, tpch.lineitem); keys: l_shipmode (bound in tpch
+Q13   C R R R  yes       yes       100%   no input column partitions the plan's computation
+Q14   C R R R  yes       yes       100%   no input column partitions the plan's computation
+Q15   C R R R  yes       yes       100%   no key is bound in every changed input (tpch.lineitem); keys: s_suppkey (bound in tpch.supplier); s_
+Q16   C - - -  yes       yes         0%   
+Q17   C R R R  yes       yes       100%   no input column partitions the plan's computation
+Q18   C R R P  yes       yes        89%   
+Q19   C R R R  yes       yes       100%   no input column partitions the plan's computation
+Q20   C R R R  yes       yes       100%   no key is bound in every changed input (tpch.lineitem); keys: s_name (bound in tpch.supplier); s_add
+Q21   C R R R  yes       yes       100%   no key is bound in every changed input (tpch.lineitem, tpch.orders); keys: s_name (bound in tpch.sup
+Q22   C R R R  yes       yes       100%   no input column partitions the plan's computation

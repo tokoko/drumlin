@@ -18,3 +18,7 @@ Maven into `~/.ivy2`.
 
 See `docs/api-evolution.md` for how the API develops stage by stage, and
 `docs/roadmap.md` for needed features not yet scheduled.
+
+`benchmarks/tpch` runs the 22 TPC-H queries as SQL models through refresh
+cycles and reports what stays incremental (`uv run --group bench python
+benchmarks/tpch/harness.py`; see its README).
