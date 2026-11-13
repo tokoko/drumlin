@@ -174,3 +174,16 @@ def revenue_by_current_segment(table):
         .group_by("segment")
         .agg(sub.f.sum(sub.col("amount")).alias("revenue"))
     )
+
+
+def test_columns_used_only_inside_a_cast_are_used(tmp_path):
+    # Cast's operand is a field named "input", like a relation's input; it
+    # used to be skipped, so q looked unused and a change to it invisible.
+    from pyiceberg.catalog.sql import SqlCatalog
+
+    cat = SqlCatalog("t", uri=f"sqlite:///{tmp_path}/c.db", warehouse=f"file://{tmp_path}")
+    cat.create_namespace("raw")
+    cat.create_table("raw.x", schema=pa.schema([("k", pa.string()), ("amount", pa.float64()), ("q", pa.int32())]))
+    model = drumlin.sql_model("mart.m", "SELECT k, sum(amount) AS s, avg(q) AS aq FROM raw.x GROUP BY k")
+    cm = drumlin.Project(cat, [model]).compile()["mart.m"]
+    assert cm.used_columns["raw.x"] == {"k", "amount", "q"}

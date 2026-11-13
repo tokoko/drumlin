@@ -79,3 +79,21 @@ next step on the roadmap.
 4. **Read projections.** Optimized plans prune columns in reads; drumlin's
    analysis gave up on those reads. It now maps outputs through the
    projection (`plan.read_columns`).
+
+## Native vs Arrow I/O (sf 0.1, one spec cycle)
+
+`--arrow-io` reads and writes through pyiceberg/Arrow instead of natively
+(stage 8). All 22 queries are correct either way. drumlin's time for all
+queries: initial build 4.3 s native vs 6.9 s Arrow; a refresh cycle 9.2 s vs
+12.0 s.
+
+## Signed deltas (stage 9)
+
+`--no-signed` recomputes aggregates instead of maintaining them. Runs show
+`S` for a maintained aggregate. Pipeline refresh, sf 0.1, 3 cycles: Q1, Q6,
+Q14 and Q19 are maintained and read 12–13% of the input files (55–100%
+without); joins whose both sides change recompute by the cost guard (their
+delta terms would read more than a recompute). The spec refresh maintains
+nothing: RF2's deletes touch every lineitem file, which copy-on-write
+rewrites, so the diff would read the whole table. Times are on par with
+recomputing at sf 0.1 and sf 1 (fixed per-run costs dominate locally).

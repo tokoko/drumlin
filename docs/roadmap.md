@@ -5,52 +5,28 @@ Stage work lives in `api-evolution.md`.
 
 ## Engine-native Iceberg reads and writes
 
-**Today.** Execution and Iceberg I/O are separate. pyiceberg reads each input
-into an Arrow table in Python memory (`Project._materialize`).
-`DataFusionEngine.execute` registers those as in-memory batches and runs the
-Substrait plan. The result is collected into one Arrow table, and pyiceberg
-writes and commits it. Every byte passes through Python, and everything is
-materialized in memory at once.
+*Built in stage 8:* pyiceberg plans files, DataFusion reads them natively
+(region filters and fills as expressions) and writes Parquet, which pyiceberg
+commits with `add_files` (plus a delete) in one transaction, with the state
+in the snapshot summary. Fallbacks to pyiceberg for delete files, evolved
+schemas, non-local files, and `bucket` / `truncate` targets. Open:
 
-**Wanted.** The engine reads from and writes to Iceberg itself, streaming,
-with its own scan planning and predicate pushdown. drumlin still decides
-*what* to read and *what* to replace.
-
-**Reads.** pyiceberg tables expose `__datafusion_table_provider__`, which
-returns an iceberg-rust table provider through `pyiceberg-core`, so
-`ctx.register_table(name, iceberg_table)` should work. Not tried yet.
-pyiceberg's `datafusion` extra pins `datafusion<54`, and drumlin is on 55. The
-provider goes over the FFI, so a version mismatch may not load. Requirements
-the native read must meet:
-
-* **Pinned snapshot.** Reads must happen at the snapshot id recorded in the
-  state, not "current at execution time".
-* **Partition filters.** Rather than pre-filtering in pyiceberg, inject the
-  partition predicate into the Substrait plan as a `FilterRel` over the
-  `ReadRel`, and let the engine push it down. This is engine-agnostic.
-* **Append deltas.** Stage 2.1 reads only the files added in a snapshot range.
-  A native provider would need to accept an explicit file list or a snapshot
-  range. Until it does, append mode can keep using pyiceberg.
-
-**Writes.** The constraint is drumlin's state: every commit must carry the
-`drumlin.*` snapshot summary properties, and partition replacement needs
-overwrite-with-filter semantics. Engine writers are unlikely to offer both. The
-likely split:
-
-* The engine writes **data files only** (Parquet, laid out by the target's
-  partition spec).
-* drumlin **commits** them through pyiceberg: an append, or files-removed plus
-  files-added for a partition overwrite, with the state in the snapshot
-  summary.
-
-That keeps commits, and therefore state, in one place regardless of engine.
-
-**API impact.** `Engine.execute(plan, inputs: dict[str, pa.Table])` becomes
-something like `execute(plan, inputs: dict[str, ScanSpec]) -> WriteResult`.
-`ScanSpec` carries the table, snapshot range and filter. `WriteResult` is
-either Arrow or a list of written data files. This refactor also helps
-multi-engine support, since each engine declares which `ScanSpec`s it can
-read natively and drumlin falls back to Arrow for the rest.
+* **Delete files natively:** apply position deletes / DVs in the engine
+  (anti-join on (file, position), or a provider that applies them), so
+  merge-on-read inputs don't fall back.
+* **Schema evolution natively:** map columns by field id when reading
+  Parquet (DataFusion reads by name).
+* **Object stores:** register S3 / GCS / ADLS with DataFusion and read and
+  write there (only `file://` today).
+* **Many files:** a read is a UNION of one scan per file (datafusion-python
+  can't take a file list); fine for hundreds, maybe not for tens of
+  thousands. A listing provider with an explicit file list would fix it.
+* **iceberg-rust's DataFusion integration:** pyiceberg-core 0.10's provider
+  segfaults on DataFusion 55 (built against an older one) and can't pin a
+  snapshot. `apache/datafusion-iceberg` (moved out of iceberg-rust, Sept
+  2026) writes appends only, without snapshot properties. Revisit when either
+  catches up.
+* **History targets** keep their writers (pyiceberg, Spark).
 
 ## Parallel execution of independent models
 
@@ -461,6 +437,11 @@ Built in stage 6 (`history=drumlin.scd2.snapshots/intervals`, `IcebergWriter`,
 
 ## Incremental aggregation: signed deltas and window shifts
 
+*Signed deltas built in stage 9* (single-level SUM / COUNT / AVG over
+select-project-join-union plans, state in a hidden table, cost-guarded);
+next steps in "Signed deltas: next steps" below. The window shift isn't
+built.
+
 **Why.** In the TPC-H runs (`benchmarks/tpch`), most queries are aggregates
 over the whole history with no key a change can be narrowed by, so every
 refresh cycle recomputes them in full, whether the change is spread across
@@ -531,3 +512,265 @@ result changes with no input change to detect).
 
 Order: signed deltas first (corrections need them anyway, and they cover
 most of TPC-H), then the window shift.
+
+## Signed deltas: next steps
+
+The first version (stage 9) keeps each maintained aggregate's partial state
+(`__n`, and per measure `c_j` / `s_j`) in a hidden table
+`<model>__drumlin_state`, and every run rewrites the whole state and the
+whole output.
+
+### Narrow the full reads of delta terms (semi-join reduction)
+
+The biggest gap in the TPC-H runs: where two joined inputs both changed,
+`Δorders ⋈ lineitem_old` reads all of lineitem, so the cost guard falls back
+to recomputing (Q3, Q5, Q7–Q10, Q12). Filter each full read by the delta's
+join keys (`l_orderkey IN (keys of Δorders)`), pruned by file stats where
+the keys cluster. See "Semi-join reduction in delta terms" above; signed
+deltas make it the deciding factor.
+
+### Cheaper fixed costs
+
+At local sf 0.1–1, maintained runs read ~10% of the files but take as long
+as a recompute: the content diff builds Python rows, and the state is a
+second commit. An Arrow-native diff, and committing state and target
+together (below), are what make the reduction in reads show up as time.
+
+### Merge only the touched groups
+
+The real cost of v1: each run rewrites the whole state and the whole output,
+O(groups). Trivial for Q1 (4 groups), wasteful for "revenue per order"
+(millions rewritten to change a few). Instead: the distinct keys of the
+signed delta are the touched groups; read only their state rows, merge,
+and replace just those keys in the state and in the output (delete + add,
+both tables partitioned alike so the deletes stay file-local). Cost becomes
+O(changed rows + touched groups).
+
+### The target as its own state, where the plan allows
+
+A separate state table is needed when the target can't hold the state:
+
+* the target doesn't have every group: `HAVING` drops groups whose state
+  must still be tracked, and `ORDER BY ... LIMIT n` keeps n of them;
+* it holds finished values: `AVG` needs its sum and count;
+  `100 * sum(a) / sum(b)` can't be updated even though the sums could;
+* Iceberg has no hidden columns: adding state columns changes the schema
+  users query.
+
+When the plan above the aggregate only renames or reorders columns, and
+every state column is already an output (`SUM(x)` with `COUNT(*)`; a
+nullable `SUM` also needs `COUNT(x)` to tell an all-NULL group from 0),
+the target *is* the state: update it directly, one table, one commit.
+Common shapes (daily revenue, counts per key) qualify.
+
+### One commit for state and target
+
+Otherwise keep the state table, but commit it and the target in one
+multi-table transaction where the catalog supports it (the REST catalog's
+multi-table commit endpoint), instead of detecting a half-done run by
+comparing recorded inputs. Shares the mechanism with "Cross-model atomic
+publish".
+
+Longer term: one table holding the state columns, with a view exposing the
+query's columns (needs catalog view support; pyiceberg's SQL catalog has
+none).
+
+### Share state between measures
+
+`sum(x)`, `avg(x)` and `count(x)` in one query each get their own `c_j` /
+`s_j` today; deduplicate by argument expression so they share one count
+and sum. `COUNT(*)` is `__n`.
+
+### COUNT(DISTINCT), MIN and MAX: per-value counts, then bitmaps
+
+A bitmap per group isn't invertible (a delete can't clear a bit another
+row may share), so for changes with deletes store a count per value:
+state `(group, value) -> rows`, and `COUNT(DISTINCT v)` = values with a
+count above 0. That's a nested aggregate, which is what DataFusion's
+optimizer already rewrites `COUNT(DISTINCT)` into; maintain the
+*innermost* aggregate by signed deltas and finish the ones above it from
+the state. The same multiset makes `MIN` / `MAX` maintainable under deletes.
+
+Later, opt-in: Roaring bitmaps per group for append-only, high-cardinality
+inputs (a few MB per day instead of millions of state rows; they roll up
+exactly by OR). Integers only (or dictionary-encoded), no bitmap type in
+Substrait / Iceberg / DataFusion: a binary column and a custom aggregate,
+likely in Rust. HLL sketches are the approximate variant.
+
+## Narrowing through joins, windows and cascades
+
+From the TPC-H runs: 19 of 22 queries refresh in full under the spec
+refresh. Besides aggregates (signed deltas, above), three causes:
+
+### Translating a changed region through a join
+
+"No key is bound in every changed input": Q4 groups by `o_orderpriority`
+(a column of `orders`); a change to `lineitem` is confined to some
+`l_orderkey` values, but which priorities that touches isn't known without
+the join. The same for a dimension update in `fact ⋈ dim GROUP BY day`:
+"customer 42 changed" doesn't say which days.
+
+Translate instead of giving up: the changed input's region on its *join*
+key (`l_orderkey ∈ {...}`, from the content diff or stats) is looked up in
+the other side to get the region on the output key:
+
+    SELECT DISTINCT o_orderpriority FROM orders WHERE o_orderkey IN (...changed...)
+
+A small semi-join, not a recompute; the result is an ordinary key region,
+and the rest (partition recompute) is unchanged. Chains of joins translate
+step by step along the equi-join path from the changed input to an input
+the key is bound in. The lookup must read the other side at the *old and
+new* snapshots if it changed too (a row moving between keys touches both).
+Covers Q4, Q5, Q9, Q10, Q12, Q15, Q20, Q21 and most fact-to-dimension models.
+
+### Window functions keep their PARTITION BY keys
+
+The key tracer drops every binding at a window function. A window
+`PARTITION BY k` computes each row only from rows with the same `k`, so `k`
+stays bound exactly as through a `GROUP BY k`. Cheap: a tracer rule.
+(`ORDER BY` within the partition doesn't matter for this; the frame never
+crosses partitions.)
+
+### Cascades narrowed by the upstream's actual change
+
+A model downstream of one that refreshes in full refreshes in full too,
+even if the upstream's output barely changed (often it didn't change at
+all). drumlin can diff the upstream's new output against its previous
+snapshot (the content diff, on the columns the downstream reads) and pass
+the downstream that region instead. It turns "upstream rebuilt" into
+"upstream changed in these keys" (or "didn't change": skip). Pairs with
+"Diff before write" above.
+
+## OpenLineage integration
+
+drumlin knows more than a SQL parser can: the plan says exactly which input
+columns each output column comes from, and every run is pinned to Iceberg
+snapshots. Emit OpenLineage run events (START / COMPLETE / FAIL) per model run:
+
+* **datasets:** inputs and output as Iceberg tables (namespace = the
+  catalog), with schema facets, and **dataset versions** = the snapshot ids
+  read and written;
+* **column lineage facet** from the plan: `output_origins` already gives
+  direct passthroughs. Extend it to every input column an output expression
+  references, and classify by OpenLineage's transformation types (IDENTITY /
+  TRANSFORMATION / AGGREGATION for direct; FILTER / JOIN / GROUP_BY for
+  indirect, from filters, join conditions and grouping keys; `used_columns`
+  covers the latter);
+* **a drumlin run facet:** the action kind, the region recomputed, files
+  read / total, held values, and the reasons.
+
+Transport via the `openlineage-python` client (HTTP, console, file).
+Marquez or any OpenLineage backend then gets plan-exact column lineage, and
+Airflow's OpenLineage provider would link it to the task running drumlin.
+
+## Airflow integration
+
+drumlin decides per model whether anything needs doing, so orchestration
+only has to call it. Options, from coarse to fine:
+
+1. **One operator:** `DrumlinRunOperator(project=..., select=...)`, a task
+   that runs a project or a selection of models. Needs a stable entry point
+   (`drumlin run --project ... --select ...`, and `Project.run(select=...)`).
+2. **One task per model, generated from drumlin's DAG** (as Cosmos does for
+   dbt): per-model retries, parallelism and visibility. Each task runs one
+   model, and a model with nothing to do is a cheap skip.
+3. **Data-aware scheduling:** each Iceberg table is an Airflow Dataset/Asset.
+   Model tasks consume their inputs' assets and produce their targets'. The
+   as-of (gating) can travel as asset-event metadata, so a model triggers
+   when its inputs are *ready*, not just updated.
+
+Pairs with OpenLineage: Airflow's OpenLineage provider would pick up
+drumlin's events for the task.
+
+## Model changes without full refreshes
+
+Today any change of a model's fingerprint is a full refresh. Finer, by
+comparing the old and new plans (this needs the old plan stored, e.g. under
+the table's metadata location keyed by fingerprint, not just its hash):
+
+* **Column-level impact:** compare the expression computing each output
+  column. Columns whose expression and inputs are unchanged are unchanged.
+  Downstream models that use only unchanged columns (`used_columns`) don't
+  need anything, even if this one does.
+* **Added output columns** (non-breaking): existing columns stay; only the
+  new one needs computing. Iceberg still rewrites files to fill it, but
+  downstream models that don't read it are unaffected.
+* **Predicate changes on a key** (e.g. `day >= X` becoming `day >= Y`): only
+  the symmetric difference of the two predicates' regions on that key
+  changes, so recompute just that region.
+* **Forward-only changes** (opt-in, e.g. `@model(..., on_change="forward")`):
+  the new logic applies to regions recomputed from now on, history is kept,
+  and an explicit backfill command restates chosen regions.
+
+## Source columns added (and refilled) without changing existing data
+
+Confirmed today: adding a column a model never reads makes it **fully
+refresh**, DataFrame and SQL models alike, because the plan embeds the
+input's full schema and the fingerprint changes. Two parts:
+
+* **Schema:** fingerprint only what the plan depends on: each read's
+  columns that are used (`used_columns`), not its full base schema. Iceberg
+  appends new columns at the end, so existing field indices don't move.
+  Then an unused new column is no change at all.
+* **Data rewrite** (the column backfilled by rewriting every file, other
+  values identical): drumlin can't tell from metadata that the other columns
+  are unchanged. The content diff on used columns proves it, but reads every
+  rewritten file twice (fine for small tables, costly for large).
+
+### Declared changed columns: a generalization of `replace`
+
+Iceberg already has one declaration of this kind: a `replace` snapshot
+(compaction) says *no field of any row changed*, and drumlin skips it
+without reading. A changed-columns declaration says *only fields F of
+existing rows changed*; `replace` is the case F = {}. drumlin would skip a
+model whose used columns (by field id) don't intersect F, read nothing.
+
+Semantics it must carry:
+
+* **no rows added or removed**, only values of F in existing rows. Without
+  that, a merge-on-read UPDATE (deleted positions + rewritten rows) is
+  indistinguishable from real deletes and inserts;
+* **field ids, not names**, so it survives renames;
+* **a superset is fine** (a column listed but unchanged costs only an
+  unneeded recompute), an omission is not.
+
+Which writes can declare it:
+
+| write | F |
+|---|---|
+| `UPDATE ... SET a = ..., b = ...` | {a, b} |
+| `MERGE` with only `WHEN MATCHED THEN UPDATE` clauses | union of assigned columns |
+| full-table backfill of a new column | {the new column} |
+| `MERGE` with `INSERT` / `DELETE`, `INSERT`, `DELETE` | not applicable: rows come and go |
+
+The engine running the statement knows F trivially; nothing records it today.
+
+**Status in Iceberg (checked Nov 2026):** no proposal declares changed
+columns in a snapshot. Adjacent: the V4 *column updates* proposal
+(apache/iceberg#15146, spec PR #16425, both open) writes partial updates as
+**column files** aligned with a data file, each listing its `field_ids` in
+the manifest, and sets `_last_updated_sequence_number` for rows that
+changed. Once it lands, a column-update commit states its changed fields
+structurally (a superset: unchanged values are still written), and drumlin
+can skip on it with no convention.
+
+Plan:
+
+1. **Now (v2 / v3):** a snapshot summary convention,
+   `drumlin.updated-field-ids = 7,9` (with an operation of `overwrite` and
+   no added or removed rows otherwise). Free-form summary keys are ignored by
+   other readers, so it's backward compatible. Writers set it explicitly;
+   from Spark via `spark.sql.iceberg.snapshot-property.drumlin.updated-field-ids`.
+   Trusted like the as-of: explicit writer metadata drumlin can't verify.
+   Optionally, verify by sampling with the content diff.
+2. **V4:** read column files' `field_ids` from the manifests; skip models
+   that don't use any of them; no convention needed.
+3. **Upstream:** propose standardizing the summary key for v2 / v3 on the
+   Iceberg dev list, as the snapshot-level counterpart of V4 column files,
+   so engines (Spark UPDATE / MERGE) set it themselves.
+
+Not enough on its own: v3 row lineage keeps `_row_id` across a merge-on-read
+UPDATE, so changed rows can be paired, but it says which *rows* changed, not
+which columns. The content diff already handles that case cheaply (few
+changed rows); the expensive case is the copy-on-write full rewrite, which
+is what the declaration (or V4 column files) is for.

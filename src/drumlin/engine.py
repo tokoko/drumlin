@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import pyarrow as pa
-from datafusion import SessionContext
+from datafusion import SessionConfig, SessionContext
 from datafusion.substrait import Consumer, Serde
 from substrait import algebra_pb2 as stalg
 from substrait import plan_pb2 as stp
@@ -12,37 +12,57 @@ from substrait import plan_pb2 as stp
 class DataFusionEngine:
     name = "datafusion"
 
-    def execute(self, plan: stp.Plan, inputs: dict[str, pa.Table]) -> pa.Table:
-        ctx = SessionContext()
-        for name, table in inputs.items():
+    def execute(self, plan: stp.Plan, inputs: dict) -> pa.Table:
+        """Run ``plan``; ``inputs`` maps table names to Arrow tables or to
+        ``drumlin.io.Scan`` descriptions, which DataFusion reads itself."""
+        _, frame = self.frame(plan, inputs)
+        return normalize(frame.to_arrow_table())
+
+    def session(self):
+        return SessionContext(SessionConfig().set("datafusion.execution.parquet.schema_force_view_types", "false"))
+
+    def frame(self, plan: stp.Plan, inputs: dict, ctx=None):
+        """The plan as a DataFusion DataFrame (not yet executed), and its
+        session (``ctx``, to build several plans in one session)."""
+        from drumlin import io
+
+        ctx = ctx or self.session()
+        for name, data in inputs.items():
             namespace, _, _ = name.rpartition(".")
             if namespace:
                 ctx.sql(f"CREATE SCHEMA IF NOT EXISTS {namespace}")
-            table = normalize(table)
+            if isinstance(data, io.Scan):
+                io.register(ctx, name, data)
+                continue
+            table = normalize(data)
             batches = table.to_batches() or [pa.RecordBatch.from_pylist([], schema=table.schema)]
             ctx.register_record_batches(name, [batches])
         logical = Consumer.from_substrait_plan(
             ctx, Serde.deserialize_bytes(explicit_read_filters(plan).SerializeToString())
         )
-        result = ctx.create_dataframe_from_logical_plan(logical).to_arrow_table()
-        return normalize(result)
+        return ctx, ctx.create_dataframe_from_logical_plan(logical)
 
 
 def explicit_read_filters(plan: stp.Plan) -> stp.Plan:
-    """The plan with every ``ReadRel.filter`` made an explicit FilterRel.
+    """The plan with every ``ReadRel.filter`` made an explicit FilterRel, and
+    every read projection mask an explicit projection.
 
     Optimizers push predicates into scans (``ReadRel.filter``, which Substrait
     says must be applied). DataFusion's consumer hands them to the table
     provider as scan filters, and an in-memory table doesn't apply them, so
-    the predicate silently disappears. Moving it out keeps the plan's meaning
-    on any provider: read all base columns, filter (the predicate refers to
-    the base schema), then project back to what the read output.
+    the predicate silently disappears. Likewise the consumer applies a read's
+    projection mask only to plain table scans, not to views (native reads).
+    Moving both out keeps the plan's meaning on any provider: read all base
+    columns, filter (the predicate refers to the base schema), then project
+    back to what the read output.
     """
     out = stp.Plan()
     out.CopyFrom(plan)
 
     def visit(msg):
-        if isinstance(msg, stalg.Rel) and msg.WhichOneof("rel_type") == "read" and msg.read.HasField("filter"):
+        if isinstance(msg, stalg.Rel) and msg.WhichOneof("rel_type") == "read" and (
+            msg.read.HasField("filter") or msg.read.HasField("projection")
+        ):
             read = msg.read
             outputs = (
                 [item.field for item in read.projection.select.struct_items]
@@ -55,8 +75,10 @@ def explicit_read_filters(plan: stp.Plan) -> stp.Plan:
             bare.ClearField("filter")
             bare.ClearField("projection")
             bare.ClearField("common")
-            filtered = stalg.Rel(filter=stalg.FilterRel(input=stalg.Rel(read=bare), condition=read.filter))
-            project = stalg.ProjectRel(input=filtered)
+            source = stalg.Rel(read=bare)
+            if read.HasField("filter"):
+                source = stalg.Rel(filter=stalg.FilterRel(input=source, condition=read.filter))
+            project = stalg.ProjectRel(input=source)
             project.common.emit.output_mapping.extend(outputs)
             msg.CopyFrom(stalg.Rel(project=project))
             return

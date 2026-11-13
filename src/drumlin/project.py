@@ -16,7 +16,7 @@ from pyiceberg.catalog import Catalog
 from pyiceberg.exceptions import NoSuchTableError
 from pyiceberg.table import Table
 
-from drumlin import gating, history, open_end
+from drumlin import gating, history, io, open_end
 from drumlin.engine import DataFusionEngine, normalize, plain_type
 from drumlin.sql import plan_sql
 from drumlin.collapse import collapse
@@ -30,7 +30,13 @@ from drumlin.partitions import (
     key_region,
     partition_fields_on,
 )
+from datafusion import col as df_col
+from datafusion import lit
+from datafusion import functions as df_functions
+
+from drumlin import aggregate
 from drumlin.delta import appendable
+from drumlin.delta import relabel as relabel_term
 from drumlin.delta import terms as delta_terms
 from drumlin.content import ContentDiff, content_diff
 from drumlin.validity import band_region, overlap_filter
@@ -96,19 +102,24 @@ class Action:
         refresh  recompute in full and overwrite the target
         append   process only rows appended to the input, append the result
         partitions  recompute only the changed partitions, replace them in the target
+        aggregate   apply the changed input rows, signed, to the aggregate's stored state
         skip     nothing to do
     """
 
     model: str
-    kind: Literal["create", "refresh", "append", "partitions", "skip"]
+    kind: Literal["create", "refresh", "append", "partitions", "aggregate", "skip"]
     reasons: list[str] = field(default_factory=list)
     # input name -> (from snapshot exclusive, to snapshot inclusive) to read
     inputs: dict[str, tuple[int | None, int | None]] = field(default_factory=dict)
     partitions: PartitionChange | None = None
+    # aggregate: changed input -> its ContentDiff, or "appended" (new files' rows)
+    signed: dict | None = None
     # gated models, after run(): key values held back, with the reason
     held: dict = field(default_factory=dict)
     # after run(): how long deciding and materializing took
     seconds: float = 0.0
+    # after run(), aggregate: (input data files read, files of the inputs in all)
+    files_read: tuple[int, int] | None = None
 
     def __str__(self) -> str:
         why = "; ".join(self.reasons)
@@ -127,6 +138,8 @@ class Project:
         content_diff_max_rows: int = 100_000,
         sources: Iterable[gating.Source] = (),
         writer=None,
+        native_io: bool = True,
+        maintain_aggregates: bool = True,
     ):
         """``max_recompute_fraction``: when the changed region still touches more
         than this fraction of an input's files, recompute in full instead.
@@ -135,6 +148,9 @@ class Project:
         diffed row by row (on the columns the model reads, over only the files
         that changed) when those files hold at most this many rows. 0 disables
         it.
+
+        ``native_io``: let the engine read inputs and write targets itself
+        (drumlin.io); tables it can't handle natively fall back to pyiceberg.
 
         ``writer``: how history targets are written, e.g.
         ``drumlin.SparkWriter.local(catalog)`` for merge-on-read with
@@ -146,6 +162,9 @@ class Project:
         ``drumlin.as-of-source``), or its loader can write ``drumlin.as-of``
         into snapshot summaries, as drumlin models do."""
         self.sources = {s.name: s for s in sources}
+        # read inputs (and write targets) with the engine itself, where tables allow
+        self.native_io = native_io
+        self.maintain_aggregates = maintain_aggregates
         # writes history targets; IcebergWriter (pyiceberg, copy-on-write) by default
         self.writer = writer or IcebergWriter()
         self.max_recompute_fraction = max_recompute_fraction
@@ -193,6 +212,9 @@ class Project:
             delta_ok, why_not_delta = appendable(plan)
             spec = self.models[name].history
             query_schema = _output_schema(plan, arrow_schema)
+            maintained, why_not_maintained = aggregate.maintainable(plan)
+            if spec is not None or self.models[name].complete_on is not None:
+                maintained, why_not_maintained = None, "it is gated or a history"
             if spec is not None:
                 _check_history(name, spec, self.models[name].complete_on, query_schema)
             compiled[name] = CompiledModel(
@@ -212,6 +234,8 @@ class Project:
                 complete_on=self.models[name].complete_on,
                 history=spec,
                 query_schema=query_schema if spec is not None else None,
+                maintained=maintained,
+                not_maintained_because=why_not_maintained,
             )
             self._check_open_ends(compiled[name])
             key = compiled[name].complete_on
@@ -280,6 +304,8 @@ class Project:
         ranges: dict[str, tuple[int | None, int | None]] = {}
         # changed inputs that were diffed row by row
         content: dict[str, ContentDiff] = {}
+        # changed inputs that only had rows appended (and weren't diffed)
+        appended: set[str] = set()
         if state.fingerprint != cm.fingerprint:
             reasons.append(f"plan changed ({state.fingerprint} -> {cm.fingerprint})")
             only_appends = narrowable = False
@@ -291,8 +317,9 @@ class Project:
                 reasons.append(f"upstream {name} will be rebuilt")
                 only_appends = narrowable = False
                 continue
-            if planned in ("append", "partitions"):
-                verb = "appended to" if planned == "append" else "partially recomputed"
+            if planned in ("append", "partitions", "aggregate"):
+                verb = {"append": "appended to", "partitions": "partially recomputed",
+                        "aggregate": "maintained"}[planned]
                 reasons.append(f"upstream {name} will be {verb}")
                 only_appends = only_appends and planned == "append"
                 incremental[name] = ranges[name] = (recorded, None)
@@ -312,6 +339,8 @@ class Project:
                     incremental[name] = (recorded, diff.current)
                     content[name] = cd
                     continue
+            if diff.changed and diff.appends_only:
+                appended.add(name)
             if diff.changed:
                 reasons.append(f"{name} changed: {diff.detail}")
                 only_appends = only_appends and diff.appends_only
@@ -366,6 +395,13 @@ class Project:
             return Action(cm.name, "append", reasons, ranges)
         if not narrowable:
             return Action(cm.name, "refresh", reasons, full)
+        signed, why_not_signed = self._signed(cm, target, state, incremental, content, appended, upstream, moved)
+        if signed is not None:
+            rows = sum(len(d.added) + len(d.removed) for d in signed.values() if isinstance(d, ContentDiff))
+            appends = [n for n, d in signed.items() if d == "appended"]
+            what = f"{rows} changed row(s)" + (f" and the rows appended to {', '.join(appends)}" if appends else "")
+            reasons.append(f"applying {what}, signed, to the aggregate's state")
+            return Action(cm.name, "aggregate", reasons, ranges, signed=signed)
 
         change, why_not = self._changed_partitions(cm, incremental, upstream, ranges, content, release, moved)
         if change is not None:
@@ -374,6 +410,8 @@ class Project:
             return Action(cm.name, "partitions", reasons, pinned, change)
         if only_appends:
             why_not = f"{cm.not_appendable_because}, and {why_not}"
+        if why_not_signed:
+            why_not = f"{why_not}; not maintained: {why_not_signed}"
         reasons.append(f"recomputing in full because {why_not}")
         return Action(cm.name, "refresh", reasons, full)
 
@@ -478,50 +516,51 @@ class Project:
     def _materialize(self, cm: CompiledModel, action: Action) -> None:
         pinned = {name: end for name, (_, end) in action.inputs.items()}
         ends = self._open_ends(cm)
-        if action.kind == "append":
-            result = self._appended_rows(cm, action)
+        # the result stays in the engine (a DataFrame) unless something needs it
+        # in Arrow: history models, or the pyiceberg fallback
+        native = self.native_io and cm.history is None
+        maintained = cm.maintained is not None and self.maintain_aggregates and action.kind in (
+            "create", "refresh", "aggregate")
+        if maintained:
+            result = self._maintain(cm, action, ends)
+        elif action.kind == "append":
+            result = self._appended_rows(cm, action, native)
         else:
-            inputs: dict[str, pa.Table] = {}
+            inputs: dict = {}
             for name, (_, end) in action.inputs.items():
                 table = self.catalog.load_table(name)
-                if end is None:
-                    inputs[name] = _empty(table)
-                elif action.kind == "partitions" and name in action.partitions.source_columns:
+                if action.kind == "partitions" and name in action.partitions.source_columns:
                     change = action.partitions
-                    row_filter = _input_filter(change.source_columns[name], change.region)
-                    inputs[name] = table.scan(snapshot_id=end, row_filter=row_filter).to_arrow()
+                    inputs[name] = self._input(cm, name, table, end, ends,
+                                               binding=change.source_columns[name], region=change.region)
                 else:
-                    inputs[name] = table.scan(snapshot_id=end).to_arrow()
-                if end is not None:
-                    inputs[name] = self._filler(cm, name, table, end, ends)(inputs[name])
-            result = self.engine.execute(cm.plan, inputs)
+                    inputs[name] = self._input(cm, name, table, end, ends)
+            if native:
+                result = _Result(self.engine.frame(cm.plan, inputs)[1])
+            else:
+                result = _Result(self.engine.execute(cm.plan, inputs))
         if action.kind == "partitions":
             # Inputs the key isn't bound in were read in full, so the result can
             # hold rows outside the region; those must not be written.
-            result = result.filter(action.partitions.region.arrow_filter(action.partitions.target_column))
+            result = result.within(action.partitions.region, action.partitions.target_column)
 
         target = self._try_load(cm.name)
         if cm.history is not None:
-            return self._write_history(cm, action, result, target, pinned)
+            return self._write_history(cm, action, result.arrow(), target, pinned)
         keep: BooleanExpression | None = None  # target rows to leave untouched
         state = ModelState(fingerprint=cm.fingerprint, inputs=pinned,
                            input_as_of=self._fill_state(cm, pinned, ends))
         if cm.complete_on is not None:
             result, keep, state = self._gate(cm, action, result, target, pinned)
+        props = state.to_properties()
+
         if action.kind == "append":
-            target.append(result, snapshot_properties=state.to_properties())
-            return
+            return self._write(target, result, None, props)
+        if action.kind == "aggregate":  # the whole (small) output, from the state
+            return self._write(target, result, AlwaysTrue(), props)
         if action.kind == "partitions":
-            with warnings.catch_warnings():
-                # A partition new to the target has no rows to replace; expected.
-                warnings.filterwarnings("ignore", "Delete operation did not match any records")
-                replace = action.partitions.region.filter(action.partitions.target_column)
-                target.overwrite(
-                    result,
-                    overwrite_filter=And(replace, Not(keep)) if keep is not None else replace,
-                    snapshot_properties=state.to_properties(),
-                )
-            return
+            replace = action.partitions.region.filter(action.partitions.target_column)
+            return self._write(target, result, And(replace, Not(keep)) if keep is not None else replace, props)
 
         if target is not None and not _same_columns(target, result.schema):
             # An incompatible output schema means the table is dropped and
@@ -533,16 +572,158 @@ class Project:
             self.catalog.create_namespace_if_not_exists(namespace)
             target = self._create_target(cm, result.schema)
         if target.current_snapshot() is None:
-            target.append(result, snapshot_properties=state.to_properties())
+            return self._write(target, result, None, props)
+        return self._write(target, result, Not(keep) if keep is not None else AlwaysTrue(), props)
+
+    def _write(self, target: Table, result: "_Result", replace: BooleanExpression | None, props: dict) -> None:
+        """Commit ``result`` to ``target``: delete the rows ``replace`` selects
+        (if any) and add the result, in one transaction. Native results are
+        written as Parquet by the engine and committed with ``add_files``."""
+        with warnings.catch_warnings():
+            # replacing a region the target has no rows in yet; expected
+            warnings.filterwarnings("ignore", "Delete operation did not match any records")
+            if result.native:
+                files = io.write(result.data, target)
+                if files is not None:
+                    with target.transaction() as tx:
+                        if replace is not None and target.current_snapshot() is not None:
+                            tx.delete(replace, snapshot_properties=props)
+                        if files:
+                            tx.add_files(files, snapshot_properties=props)
+                        else:  # nothing to add: an empty commit still records the state
+                            tx.append(_empty(target), snapshot_properties=props)
+                    return
+                result = _Result(result.arrow())  # a spec the engine can't write: pyiceberg
+            if replace is None or target.current_snapshot() is None:
+                target.append(result.data, snapshot_properties=props)
+            else:
+                target.overwrite(result.data, overwrite_filter=replace, snapshot_properties=props)
+
+    # -- maintained aggregates -------------------------------------------------
+
+    @staticmethod
+    def _state_name(name: str) -> str:
+        return f"{name}__drumlin_state"
+
+    def _signed(self, cm, target, state, incremental, content, appended, upstream, moved):
+        """Changed inputs as signed rows ({name: ContentDiff or "appended"}),
+        if the model's aggregate can absorb them; else (None, why not)."""
+        if cm.maintained is None or not self.maintain_aggregates:
+            return None, ""
+        if moved:
+            return None, "open ends moved with the as-of"
+        stored = self._try_load(self._state_name(cm.name))
+        stored_state = ModelState.from_table(stored) if stored is not None else None
+        if stored_state is None or stored_state.fingerprint != cm.fingerprint \
+                or stored_state.inputs != state.inputs:
+            return None, "its stored state isn't that of the last build"
+        signed = {}
+        for name in incremental:
+            if name in content:
+                signed[name] = content[name]
+            elif name in appended or upstream.get(name) in ("append", "partitions", "aggregate"):
+                # (plan(): an upstream model's write is assumed diffable)
+                signed[name] = "appended" if name in appended or upstream.get(name) == "append" else None
+            else:
+                return None, f"the changed rows of {name} aren't known (too many to diff, or history gone)"
+        # Each delta term reads its changed input's rows, and every other read
+        # in full: where two joined inputs both changed, that's more than a
+        # recompute. (Narrowing those reads by the delta's join keys is next.)
+        files = {n: len(self.catalog.load_table(n).inspect.files()) for n in cm.inputs if n not in upstream}
+        total = sum(files.values())
+        scanned: set[str] = set()
+        for term in delta_terms(cm.maintained.inner, set(signed)):
+            scanned |= {n for n, which in term.reads.values() if which != "delta"}
+        read = sum(files.get(n, 0) for n in scanned)
+        if total and read > self.max_recompute_fraction * total:
+            return None, (f"its delta terms would read {', '.join(sorted(scanned))} in full "
+                          f"({read} of {total} file(s))")
+        return signed, ""
+
+    def _maintain(self, cm: CompiledModel, action: Action, ends: dict) -> "_Result":
+        """The output of a maintained aggregate: its state brought up to date
+        (from all input rows, or from the signed changed rows), stored, and
+        finished through the rest of the plan."""
+        m = cm.maintained
+        ctx = self.engine.session()
+        pinned = {name: end for name, (_, end) in action.inputs.items()}
+        stored = self._try_load(self._state_name(cm.name))
+        frames = []  # (DataFrame of inner rows, sign; 0 = no rows, for the schema only)
+        scanned: set[str] = set()
+        if action.kind != "aggregate":
+            inputs = {n: self._input(cm, n, self.catalog.load_table(n), end, ends)
+                      for n, (_, end) in action.inputs.items()}
+            frames.append((self.engine.frame(m.inner, inputs, ctx)[1], 1))
         else:
-            with warnings.catch_warnings():
-                # the previous build may have had no rows to replace; expected
-                warnings.filterwarnings("ignore", "Delete operation did not match any records")
-                target.overwrite(
-                    result,
-                    overwrite_filter=Not(keep) if keep is not None else AlwaysTrue(),
-                    snapshot_properties=state.to_properties(),
-                )
+            cache: dict = {}
+
+            def contents(name: str, which: str, sign: int):
+                start, end = action.inputs[name]
+                table = self.catalog.load_table(name)
+                if which != "delta":
+                    if which not in cache.setdefault(name, {}):
+                        cache[name][which] = self._input(cm, name, table, end if which == "new" else start, ends)
+                    return cache[name][which]
+                change = action.signed[name]
+                if change == "appended":
+                    return self._input(cm, name, table, end, ends, delta_from=start) if sign > 0 else _empty(table)
+                rows = change.added if sign > 0 else change.removed
+                return _rows_table(table, rows)
+
+            def empty(name: str, sign: int) -> bool:
+                change = action.signed[name]
+                if change == "appended":
+                    return sign < 0
+                return not (change.added if sign > 0 else change.removed)
+
+            terms = delta_terms(m.inner, set(action.signed))
+            for k, term in enumerate(terms):
+                delta = next(n for n, which in term.reads.values() if which == "delta")
+                for sign in (1, -1):
+                    # a term over no rows contributes nothing; it's still built
+                    # (lazily, nothing is read) if it's the only one, for the schema
+                    last = k == len(terms) - 1 and sign < 0 and not frames
+                    if empty(delta, sign) and not last:
+                        continue
+                    t = relabel_term(term, f"t{k}{'p' if sign > 0 else 'm'}_")
+                    inputs = {reg: contents(n, which, sign) for reg, (n, which) in t.reads.items()}
+                    frames.append((self.engine.frame(t.plan, inputs, ctx)[1], 0 if empty(delta, sign) else sign))
+                    for value in inputs.values():
+                        if isinstance(value, io.Scan) and sign != 0 and not empty(delta, sign):
+                            scanned.update(value.files)
+            diffed = sum(sum(d.files) for d in action.signed.values() if isinstance(d, ContentDiff))
+            total = sum(len(self.catalog.load_table(n).inspect.files()) for n in action.inputs)
+            action.files_read = (len(scanned) + diffed, total)
+        inner_schema = io.schema_of(frames[0][0])
+        frames = [(f, sign) for f, sign in frames if sign != 0]
+        signed = [frame.with_column("__sign", lit(pa.scalar(sign, pa.int64()))) for frame, sign in frames]
+        parts = [aggregate.partial(m, f) for f in signed]
+        schema = None
+        if action.kind == "aggregate":
+            prior = stored.scan().to_arrow()
+            schema = prior.schema
+            parts.insert(0, ctx.from_arrow(prior))
+        new_state = normalize(aggregate.merge(m, parts, schema).to_arrow_table())
+
+        # the state first: if the target's write fails, the state is ahead of
+        # it and isn't used (its inputs differ); the next run rebuilds both
+        props = ModelState(fingerprint=cm.fingerprint, inputs=pinned).to_properties()
+        if stored is not None and not _same_columns(stored, new_state.schema):
+            self.catalog.drop_table(self._state_name(cm.name))
+            stored = None
+        if stored is None:
+            self.catalog.create_namespace_if_not_exists(cm.name.split(".")[0])
+            stored = self.catalog.create_table(self._state_name(cm.name), schema=new_state.schema)
+        if stored.current_snapshot() is None:
+            stored.append(new_state, snapshot_properties=props)
+        else:
+            stored.overwrite(new_state, snapshot_properties=props)
+
+        finished = aggregate.finish(m, ctx.from_arrow(new_state), inner_schema)
+        finished_arrow = normalize(finished.to_arrow_table())
+        top = m.top(finished_arrow.schema)
+        frame = self.engine.frame(top, {aggregate.AGG_TABLE: finished_arrow})[1]
+        return _Result(frame) if self.native_io else _Result(normalize(frame.to_arrow_table()))
 
     # -- history -----------------------------------------------------------
 
@@ -616,10 +797,49 @@ class Project:
         provider = gating.provider_for(table, snapshot_id, self.sources.get(name))
         return provider.read(table, snapshot_id) if provider is not None else None
 
-    def _filler(self, cm: CompiledModel, name: str, table: Table, snapshot_id: int | None, ends: dict):
-        """A function filling ``name``'s open ends with its as-of at ``snapshot_id``."""
+    def _input(self, cm: CompiledModel, name: str, table: Table, snapshot_id: int | None, ends: dict, *,
+               binding=None, region: KeyRegion | None = None, delta_from: int | None = "none"):
+        """What the engine reads for input ``name`` at ``snapshot_id``: a
+        native ``io.Scan`` when the table allows it, else an Arrow table read
+        by pyiceberg. ``region`` restricts it to rows that can contribute to
+        that region (``binding``: the column or Band the input is bound by);
+        ``delta_from`` reads only rows appended after that snapshot."""
+        delta = delta_from != "none"
+        if snapshot_id is None:
+            return _empty(table)
+        fill = self._fill_spec(cm, name, table, snapshot_id, ends)
+        row_filter = _input_filter(binding, region) if region is not None else None
+        if self.native_io:
+            tasks = None
+            if delta:
+                tasks = table.incremental_append_scan(
+                    from_snapshot_id_exclusive=delta_from, to_snapshot_id_inclusive=snapshot_id).plan_files()
+            scan = io.plan_scan(table, snapshot_id, row_filter, tasks=tasks)
+            if scan is not None:
+                if region is not None:
+                    schema = scan.schema
+                    scan.where = (lambda: io.overlap_expr(binding, region, schema)) if isinstance(binding, Band) \
+                        else (lambda: io.region_expr(region, binding, schema.field(binding).type))
+                scan.fill = fill
+                return scan
+        if delta:
+            data = table.incremental_append_scan(
+                from_snapshot_id_exclusive=delta_from, to_snapshot_id_inclusive=snapshot_id).to_arrow()
+        elif row_filter is not None:
+            data = table.scan(snapshot_id=snapshot_id, row_filter=row_filter).to_arrow()
+        else:
+            data = table.scan(snapshot_id=snapshot_id).to_arrow()
+        data = _as_current_schema(table, data, snapshot_id)
+        if fill is not None:
+            column, value, sentinel = fill
+            data = open_end.fill(data, open_end.OpenEnd(column, sentinel), value)
+        return data
+
+    def _fill_spec(self, cm: CompiledModel, name: str, table: Table, snapshot_id: int | None, ends: dict):
+        """(column, fill value, sentinel) for ``name``'s open ends at
+        ``snapshot_id``, or None if it isn't filled."""
         if name not in ends or snapshot_id is None:
-            return lambda data: data
+            return None
         end, inclusive = ends[name]
         as_of = self._as_of_at(name, table, snapshot_id)
         if as_of is None:
@@ -627,12 +847,21 @@ class Project:
                 f"{name}: open ends of {end.column} are filled with the as-of, but none is known "
                 "(give it drumlin.as-of-source or drumlin.as-of)"
             )
+        kind = normalize(table.schema().as_arrow().empty_table()).schema.field(end.column).type
+        return end.column, open_end.fill_value(as_of, inclusive, kind), end.sentinel
+
+    def _filler(self, cm: CompiledModel, name: str, table: Table, snapshot_id: int | None, ends: dict):
+        """A function filling ``name``'s open ends (in an Arrow table) with its
+        as-of at ``snapshot_id``."""
+        spec = self._fill_spec(cm, name, table, snapshot_id, ends)
+        if spec is None:
+            return lambda data: data
+        column, value, sentinel = spec
 
         def apply(data: pa.Table) -> pa.Table:
-            i = data.schema.get_field_index(end.column)
-            if i < 0:
+            if data.schema.get_field_index(column) < 0:
                 return data
-            return open_end.fill(data, end, open_end.fill_value(as_of, inclusive, data.schema.field(i).type))
+            return open_end.fill(data, open_end.OpenEnd(column, sentinel), value)
 
         return apply
 
@@ -690,11 +919,11 @@ class Project:
         released, _ = gating.ready(rules, set(pending), tables)
         return released
 
-    def _gate(self, cm: CompiledModel, action: Action, result: pa.Table, target, pinned: dict):
+    def _gate(self, cm: CompiledModel, action: Action, result: "_Result", target, pinned: dict):
         """Hold back result rows for key values some input isn't ready for."""
         key = cm.complete_on
         rules, ungated, tables = self._rules(cm, pinned)
-        computed = set(pc.unique(result.column(key)).to_pylist())  # distinct values only
+        computed = result.values(key)  # distinct values only
         # values pending from earlier runs that this run didn't recompute
         old = ModelState.from_table(target) if target is not None else None
         kept = set()
@@ -706,7 +935,7 @@ class Project:
         keep = None
         withheld = set(held) & computed
         if withheld:
-            result = result.filter(~pc.field(key).isin(list(withheld)))
+            result = result.without(key, withheld)
         if held:
             keep = In(key, set(held))  # previously published rows stay as they were
             by_reason: dict[str, list] = {}
@@ -734,37 +963,41 @@ class Project:
             return KeyRegion(frozenset(diff.values(binding)), (), frozenset({"diff"}))
         return key_region(table, binding, files)
 
-    def _appended_rows(self, cm: CompiledModel, action: Action) -> pa.Table:
+    def _appended_rows(self, cm: CompiledModel, action: Action, native: bool) -> "_Result":
         """New output rows for appended inputs, by the delta rule (drumlin.delta)."""
         changed = {n for n, (start, end) in action.inputs.items() if start != end}
         cache: dict[tuple[str, str], pa.Table] = {}
         ends = self._open_ends(cm)
 
-        def contents(name: str, which: str) -> pa.Table:
+        def contents(name: str, which: str):
             if (name, which) not in cache:
                 table = self.catalog.load_table(name)
                 start, end = action.inputs[name]
                 if which == "delta":
-                    data = table.incremental_append_scan(
-                        from_snapshot_id_exclusive=start, to_snapshot_id_inclusive=end
-                    ).to_arrow()
+                    cache[(name, which)] = self._input(cm, name, table, end, ends, delta_from=start)
                 else:
-                    at = end if which == "new" else start
-                    data = _empty(table) if at is None else table.scan(snapshot_id=at).to_arrow()
-                at = start if which == "old" else end
-                if at is not None:
-                    data = self._filler(cm, name, table, at, ends)(data)
-                cache[(name, which)] = data
+                    cache[(name, which)] = self._input(cm, name, table, end if which == "new" else start, ends)
             return cache[(name, which)]
 
+        terms = delta_terms(cm.plan, changed)
+        if not terms:
+            # nothing appended anywhere: commit an empty append to advance the state
+            return _Result(_empty(self.catalog.load_table(cm.name)))
+        if native:  # every term in one session, unioned
+            ctx, frames = self.engine.session(), []
+            for k, term in enumerate(terms):
+                term = relabel_term(term, f"t{k}_")
+                inputs = {reg: contents(t, which) for reg, (t, which) in term.reads.items()}
+                frames.append(self.engine.frame(term.plan, inputs, ctx)[1])
+            frame = frames[0]
+            for f in frames[1:]:
+                frame = frame.union(f)
+            return _Result(frame)
         results = [
             self.engine.execute(term.plan, {reg: contents(t, which) for reg, (t, which) in term.reads.items()})
-            for term in delta_terms(cm.plan, changed)
+            for term in terms
         ]
-        if not results:
-            # nothing appended anywhere: commit an empty append to advance the state
-            return _empty(self.catalog.load_table(cm.name))
-        return pa.concat_tables(results, promote_options="permissive")
+        return _Result(pa.concat_tables(results, promote_options="permissive"))
 
     def _content_diff(
         self, cm: CompiledModel, name: str, table: Table, old: int | None, new: int | None
@@ -894,6 +1127,82 @@ def _input_filter(binding, region: KeyRegion):
     if isinstance(binding, Band):
         return overlap_filter(binding, region)
     return region.filter(binding)
+
+
+class _Result:
+    """A model's computed rows: a DataFusion DataFrame not yet executed
+    (native) or an Arrow table."""
+
+    def __init__(self, data):
+        self.data = data
+
+    @property
+    def native(self) -> bool:
+        return not isinstance(self.data, pa.Table)
+
+    @property
+    def schema(self) -> pa.Schema:
+        return io.schema_of(self.data) if self.native else self.data.schema
+
+    def arrow(self) -> pa.Table:
+        return normalize(self.data.to_arrow_table()) if self.native else self.data
+
+    def within(self, region: KeyRegion, column: str) -> "_Result":
+        if self.native:
+            return _Result(self.data.filter(io.region_expr(region, column, self.schema.field(column).type)))
+        return _Result(self.data.filter(region.arrow_filter(column)))
+
+    def values(self, column: str) -> set:
+        if self.native:
+            distinct = self.data.select(df_col(column)).distinct().to_arrow_table()
+            return set(pc.unique(distinct.column(0)).to_pylist())
+        return set(pc.unique(self.data.column(column)).to_pylist())
+
+    def without(self, column: str, values: set) -> "_Result":
+        if self.native:
+            kind = self.schema.field(column).type
+            return _Result(self.data.filter(~df_functions.in_list(
+                df_col(column), [io.literal(v, kind) for v in values])))
+        return _Result(self.data.filter(~pc.field(column).isin(list(values))))
+
+
+def _as_current_schema(table: Table, data: pa.Table, snapshot_id: int | None) -> pa.Table:
+    """``data`` read at an older snapshot, in the table's current schema.
+
+    pyiceberg reads a snapshot in the schema it was written with, but plans
+    are compiled against the current one. Columns are matched by field id
+    (renames), added columns are NULL for old data, promoted types are cast."""
+    snapshot = table.metadata.snapshot_by_id(snapshot_id) if snapshot_id is not None else None
+    current = table.schema()
+    if snapshot is None or snapshot.schema_id is None or snapshot.schema_id == current.schema_id:
+        return data
+    old = table.schemas()[snapshot.schema_id]
+    target = normalize(current.as_arrow().empty_table()).schema
+    columns = []
+    for field, arrow_field in zip(current.fields, target):
+        try:
+            name = old.find_column_name(field.field_id)
+        except ValueError:
+            name = None
+        if name is not None and name in data.column_names:
+            columns.append(data.column(name).cast(arrow_field.type))
+        else:
+            columns.append(pa.nulls(data.num_rows, arrow_field.type))
+    return pa.Table.from_arrays(columns, schema=target)
+
+
+def _rows_table(table: Table, rows) -> pa.Table:
+    """Diffed rows (dicts of the columns a model uses) as a table in
+    ``table``'s schema; columns the model doesn't use are NULL."""
+    schema = normalize(table.schema().as_arrow().empty_table()).schema
+    if not rows:
+        return schema.empty_table()
+    present = set(rows[0])
+    return pa.Table.from_arrays(
+        [pa.array([r[f.name] for r in rows], f.type) if f.name in present else pa.nulls(len(rows), f.type)
+         for f in schema],
+        schema=schema,
+    )
 
 
 def _empty(table: Table) -> pa.Table:

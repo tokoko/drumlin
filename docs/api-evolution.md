@@ -1174,3 +1174,152 @@ recompute partially, and the rest refresh: they're whole-history aggregates
 with no usable key. That's the case for signed deltas (roadmap).
 
 Tests: `tests/test_sql.py`.
+
+---
+
+## Stage 8: engine-native Iceberg I/O
+
+### What changed for users
+
+Nothing to write; `Project(..., native_io=True)` is the default
+(`native_io=False` opts out). DataFusion now reads inputs and writes targets
+itself:
+
+* **Reads.** drumlin still decides *what* to read: pyiceberg plans the files
+  from metadata (the pinned snapshot, files pruned to a region, the files of
+  an append delta). DataFusion reads those Parquet files natively (streamed,
+  with column pruning and predicate pushdown) instead of drumlin loading every
+  input into an Arrow table first. Region filters and open-end fills become
+  DataFusion expressions over the read (`drumlin.io.Scan`).
+* **Writes.** The result stays in DataFusion: the output filter and gating
+  holds are DataFusion expressions, and only gating's distinct key values come
+  back to Python. DataFusion writes Parquet under the table's data location,
+  one file per partition. pyiceberg commits the files with `add_files`, after
+  a `delete` for refreshes and partition replaces, in **one transaction** with
+  drumlin's state in the snapshot summary. Append mode registers all
+  delta-rule terms in one session and unions them.
+
+### Fallbacks (automatic)
+
+| situation | why | path |
+|---|---|---|
+| input file with delete files (position deletes, DVs) | plain Parquet reads would return deleted rows | pyiceberg read |
+| input table whose schema evolved | Iceberg matches columns by field id, Parquet reads by name | pyiceberg read |
+| non-local or non-Parquet files | not handled yet | pyiceberg read |
+| target partitioned by `bucket` / `truncate` | the engine can't compute those partitions | pyiceberg write |
+| history models | their own writers (pyiceberg, Spark) | unchanged |
+
+### Found and fixed
+
+* **Schema evolution without a new snapshot** broke every reader of an input:
+  plans are compiled against the current schema, pyiceberg reads a snapshot
+  in the schema it was written with. Reads at a pinned snapshot are now
+  aligned to the current schema by field id (renames followed, added columns
+  NULL, promoted types cast). Present since stage 1.
+* **Read projections and views:** DataFusion's consumer only applies a read's
+  projection mask to plain table scans, so read projections are now made
+  explicit projections before execution, as read filters already were.
+* A side effect worth knowing: with native writes, a partition replace on an
+  *unpartitioned* target puts the recomputed rows in their own file, so the
+  model downstream can now narrow (where pyiceberg's overwrite produced one
+  rewritten file spanning everything).
+
+### Verified
+
+* The whole suite passes on both paths (163 tests each);
+  `DRUMLIN_TEST_IO=arrow` runs it on the pyiceberg/Arrow path.
+* `tests/test_native_io.py`: native reads and writes are actually taken; a
+  partition recompute scans only the region's files; append mode scans only
+  new files; schema evolution and `bucket` targets fall back; an empty result
+  still records the state.
+* Mutations caught: native writes skipping the delete (54 failures), native
+  reads skipping the open-end fill (6).
+* TPC-H sf 0.1, all 22 queries correct either way. drumlin time native vs
+  Arrow: initial build 4.3 s vs 6.9 s, a refresh cycle 9.2 s vs 12.0 s (the
+  cycle's remaining time is mostly deciding, not I/O). Harness:
+  `--arrow-io`.
+
+---
+
+## Stage 9: aggregates maintained by signed deltas
+
+### What changed for users
+
+Nothing to write. A model whose plan is a `SUM` / `COUNT` / `AVG` aggregate
+over a select-project-join-union subplan (inner joins, UNION ALL) is now
+*maintained*: changed input rows are applied to the aggregate, wherever in
+history they landed, instead of recomputing. `Project(...,
+maintain_aggregates=False)` opts out. A new action kind:
+
+    aggregate  mart.by_k   raw.sales changed: 1 new snapshot(s) (delete); 1 row(s) removed, 0 added ...;
+                           applying 1 changed row(s), signed, to the aggregate's state
+
+What the plan does above the aggregate is kept: projections, `HAVING`,
+`ORDER BY ... LIMIT`, expressions over measures (`100 * sum(a) / sum(b)`).
+It runs over the finished state, so it always sees every group.
+
+### How
+
+* **Signs.** Changed rows come from the content diff (removed: −1, added:
+  +1; an update is both) or from appended files (+1). The plan below the
+  aggregate goes through the delta rule (stage 3.3); each term is linear in
+  its one delta read, so it runs once over the added rows (+1) and once over
+  the removed ones (−1). Terms with no rows are skipped.
+* **State**, in a hidden table `<model>__drumlin_state`, one row per group:
+  `__n` (rows), and per measure `c_j` (non-NULL arguments) and, for SUM/AVG,
+  `s_j` (their sum). Finished: `SUM = s_j if c_j > 0`, `COUNT = c_j`,
+  `AVG = s_j / c_j` (decimal / integer, truncating like the engine's AVG).
+  A group whose `__n` reaches 0 is gone; a global aggregate keeps its row.
+* **Output**: the aggregate in the plan is replaced by a read of the
+  finished state, and the rest of the plan runs as written.
+* **Consistency**: the state is committed first, with the input snapshots
+  it reflects. If the target's write then fails, the state's inputs don't
+  match the target's, and the next run rebuilds both instead of using it.
+* **Cost guard**: each delta term reads every other input in full. Where
+  two joined inputs both changed, that's more than a recompute, so drumlin
+  recomputes when the terms would read over `max_recompute_fraction` of the
+  inputs' files (as for partition recomputes), and says so.
+
+Not maintained: `MIN` / `MAX` / `COUNT(DISTINCT)` (not invertible; DataFusion
+rewrites the latter into nested aggregates), outer / semi / anti joins
+below the aggregate, grouping sets, filtered measures, gated and history
+models. Each says why (`CompiledModel.not_maintained_because`).
+
+Floating-point sums maintained this way can differ from a recompute in the
+last digits (addition isn't associative); decimals and integers are exact.
+
+### Found and fixed
+
+* **Columns used only inside a CAST were invisible.** The plan walkers
+  skipped every protobuf field named `input` to avoid descending into child
+  relations, but `Expression.Cast` names its operand `input` too. So
+  `avg(q)` over an integer `q` (cast to float) didn't count `q` as used, and
+  the content diff, which compares only used columns, could call a change to
+  `q` "content unchanged". The same skip hid window functions and subqueries
+  inside a CAST from the row-local and appendable checks. Present since stage
+  2.3 / 3.2.1.
+
+### Verified
+
+* `tests/test_signed.py` (10): deletes, updates moving rows between groups,
+  appends, new and vanishing groups, a global aggregate emptied, joins below
+  the aggregate (both sides changing, forced past the guard; fact changes
+  with a static dimension, which scans only the dimension), a stale state
+  rebuilt, too many changed rows, `plan()` predicting it downstream.
+* `DRUMLIN_TEST_SIGNED=verify` runs the whole suite with maintenance on and
+  checks every maintained output against a recompute: 66 runs across the
+  existing scenarios (type-2 dimensions, merge-on-read, rollbacks,
+  compactions, open ends), no divergence. (Elsewhere the suite runs with it
+  off, so the partition machinery stays covered.)
+* Mutations caught: removed rows added instead of subtracted; the stored
+  state ignored.
+* TPC-H (`--no-signed` to compare). Pipeline refresh, sf 0.1: Q1, Q6, Q14
+  and Q19 are maintained and read 12–13% of the input files (from 55–100%);
+  all 22 queries still match the rebuild and DuckDB. Joins with both sides
+  changing (Q3, Q5, Q7–Q10, Q12) recompute, by the guard. The spec refresh
+  maintains nothing: RF2's deletes are spread over every file, and
+  copy-on-write rewrites them all, so the diff would read the whole table.
+  **Time: no gain at these sizes.** DataFusion recomputes a local sf 1
+  lineitem in 0.2–0.5 s, comparable to drumlin's fixed costs per run (the
+  diff, the state commit); the reduction in data read only pays off where
+  reads cost more (object stores, larger tables).

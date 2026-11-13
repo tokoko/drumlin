@@ -94,6 +94,9 @@ class CompiledModel:
     history: "SCD2 | None" = None
     # history models: the query's own output schema (``schema`` is the target's)
     query_schema: stt.NamedStruct | None = None
+    # an aggregate maintained by signed deltas (drumlin.aggregate), if it is one
+    maintained: "Maintained | None" = None
+    not_maintained_because: str = ""
 
     @property
     def recompute_key(self) -> str | None:

@@ -188,6 +188,10 @@ def main():
     ap.add_argument("--cycles", type=int, default=3)
     ap.add_argument("--queries", default="1-22")
     ap.add_argument("--out", default=None, help="write results JSON here")
+    ap.add_argument("--no-signed", action="store_true",
+                    help="don't maintain aggregates by signed deltas (recompute instead)")
+    ap.add_argument("--arrow-io", action="store_true",
+                    help="read inputs and write targets through pyiceberg/Arrow, not natively")
     args = ap.parse_args()
     wanted = set()
     for part in args.queries.split(","):
@@ -203,7 +207,8 @@ def main():
 
     sql = {q: s for q, s in queries().items() if q in wanted}
     models = {q: drumlin.sql_model(f"mart.q{q:02d}", s, namespace="tpch", strip_order=True) for q, s in sql.items()}
-    project = drumlin.Project(catalog, list(models.values()))
+    project = drumlin.Project(catalog, list(models.values()), native_io=not args.arrow_io,
+                              maintain_aggregates=not args.no_signed)
     compiled = project.compile()
 
     results = {q: [] for q in sql}
@@ -215,6 +220,8 @@ def main():
             cm = compiled[m.name]
             total = input_files(catalog, cm)
             read = a.partitions.files[0] if a.kind == "partitions" and a.partitions.files else (0 if a.kind == "skip" else total)
+            if a.kind == "aggregate" and a.files_read is not None:
+                read = a.files_read[0]
             snap = catalog.load_table(m.name).current_snapshot().summary.additional_properties
             stored = catalog.load_table(m.name).scan().to_arrow().to_pylist()
             exact = canonical(stored) == rebuild(project, cm, catalog)
@@ -233,6 +240,9 @@ def main():
         print(f"cycle {cycle + 1}: {refresh.apply(catalog, cycle)}", flush=True)
         run(f"cycle {cycle + 1}")
     print(f"done in {time.perf_counter() - started:.1f}s\n")
+    labels = [r["cycle"] for r in next(iter(results.values()))]
+    per_run = [sum(rs[i]["seconds"] for rs in results.values()) for i in range(len(labels))]
+    print("drumlin time per run (all queries): " + ", ".join(f"{label} {t:.1f}s" for label, t in zip(labels, per_run)))
 
     report(results, args)
     if args.out:
@@ -240,7 +250,7 @@ def main():
 
 
 def report(results, args):
-    letter = {"create": "C", "refresh": "R", "partitions": "P", "append": "A", "skip": "-"}
+    letter = {"create": "C", "refresh": "R", "partitions": "P", "append": "A", "aggregate": "S", "skip": "-"}
     print(f"refresh={args.refresh} sf={args.sf} cycles={args.cycles}")
     print("query  runs     = rebuild  ≈ DuckDB  read   why not narrower (last cycle)")
     for q, rs in results.items():

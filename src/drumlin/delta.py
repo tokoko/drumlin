@@ -160,3 +160,24 @@ def _prune_unions(rel: stalg.Rel, read: str) -> bool:
     for child in _children(rel):
         found = _prune_unions(child, read) or found
     return found
+
+
+def relabel(term: Term, tag: str) -> Term:
+    """The term with its reads renamed ``__drumlin.<tag>read<i>``, so several
+    terms can be registered in one engine session."""
+    plan = stp.Plan()
+    plan.CopyFrom(term.plan)
+
+    def visit(r: stalg.Rel) -> None:
+        if r.WhichOneof("rel_type") == "read" and r.read.HasField("named_table"):
+            names = list(r.read.named_table.names)
+            if names[0] == _SCHEMA:
+                del r.read.named_table.names[:]
+                r.read.named_table.names.extend([_SCHEMA, tag + names[1]])
+            return
+        for child in _children(r):
+            visit(child)
+
+    visit(plan.relations[0].root.input)
+    reads = {f"{_SCHEMA}.{tag}{name.split('.', 1)[1]}": v for name, v in term.reads.items()}
+    return Term(plan, reads)

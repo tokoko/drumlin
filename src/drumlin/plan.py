@@ -129,18 +129,18 @@ def _rel_row_local(rel: stalg.Rel) -> tuple[bool, str]:
 
 
 # fields through which a relation refers to its input relations
-_INPUT_FIELDS = {"input", "inputs", "left", "right"}
-
 
 def _expression_kinds(msg: Message):
     """Every rex_type used in the expressions of one relation (not its inputs)."""
     for field, value in msg.ListFields():
-        if field.message_type is None or field.name in _INPUT_FIELDS:
+        if field.message_type is None:
             continue
         items = value if field.is_repeated else [value]
         if field.is_repeated and field.message_type.GetOptions().map_entry:
             continue
         for item in items:
+            if isinstance(item, stalg.Rel):
+                continue  # an input relation (or a subquery's): not this relation's expressions
             if isinstance(item, stalg.Expression):
                 kind = item.WhichOneof("rex_type")
                 if kind:
@@ -616,7 +616,9 @@ def _field_refs(msg: Message) -> set[int]:
                     refs.add(m.direct_reference.struct_field.field)
             return
         for field, value in m.ListFields():
-            if field.message_type is None or field.name in _INPUT_FIELDS:
+            # (child relations are skipped by the Rel check above; a field named
+            # "input" can also be an expression's operand, e.g. Cast.input)
+            if field.message_type is None:
                 continue
             if field.is_repeated and field.message_type.GetOptions().map_entry:
                 continue

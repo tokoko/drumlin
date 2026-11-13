@@ -209,7 +209,8 @@ def test_changed_partitions_skip_maintenance_and_unknown_history(catalog):
     assert changed_partitions(table, "day", 123, end) is None
 
 
-def test_unpartitioned_target_still_gets_partition_recompute(catalog):
+@pytest.mark.parametrize("native_io", [False, True])
+def test_unpartitioned_target_still_gets_partition_recompute(catalog, native_io):
     # A pre-existing, unpartitioned target with the right columns: drumlin
     # keeps it (no drumlin state -> refresh, same columns -> no recreate).
     catalog.create_namespace("mart")
@@ -217,17 +218,25 @@ def test_unpartitioned_target_still_gets_partition_recompute(catalog):
         "mart.daily",
         schema=pa.schema([("day", pa.date32()), ("country", pa.string()), ("revenue", pa.float64())]),
     )
-    project = drumlin.Project(catalog, [daily, daily_total])
+    project = drumlin.Project(catalog, [daily, daily_total], native_io=native_io)
     assert [a.kind for a in project.run()] == ["refresh", "create"]
     assert not catalog.load_table("mart.daily").spec().fields
 
     sales(catalog).append(rows([(13, D2, "US", 1.0)]))
     actions = project.run()
     # The target being unpartitioned doesn't stop its own partition recompute
-    # (the overwrite filter is a row predicate, applied copy-on-write)...
+    # (the replace filter is a row predicate, applied copy-on-write)...
     assert actions[0].kind == "partitions"
     assert contents(catalog, "mart.daily") == from_scratch(catalog, daily)["mart.daily"]
-    # ...but it is the next model's source, and that one needs identity partitions.
-    assert actions[1].kind == "refresh"
-    # (it does have stats, but mart.daily's single rewritten file spans every day)
-    assert "still touches 2 of 2 file(s) of mart.daily" in actions[1].reasons[-1]
+    expected = from_scratch(catalog, daily, daily_total)["mart.daily_total"]
+    assert contents(catalog, "mart.daily_total") == expected
+    if not native_io:
+        # pyiceberg's overwrite puts the replaced day's rows into the same rewritten
+        # file as every other day: the next model can't narrow
+        assert actions[1].kind == "refresh"
+        assert "still touches 2 of 2 file(s) of mart.daily" in actions[1].reasons[-1]
+    else:
+        # native writes put the recomputed rows in a file of their own: the next
+        # model's diff sees exactly the changed day
+        assert actions[1].kind == "partitions"
+        assert actions[1].partitions.region.values == {D2}
