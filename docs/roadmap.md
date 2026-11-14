@@ -37,9 +37,41 @@ changes; decisions are already made per model from Iceberg state.
 ## Cross-model atomic publish
 
 Between steps of a run, readers can see an updated model next to a stale one
-downstream. Options: multi-table commits (the Iceberg REST spec has a
-transactions endpoint, and some catalogs implement it; pyiceberg support
-unverified), or writing to a branch per model and publishing them together.
+downstream. (drumlin's own runs don't care: they pin input snapshots. The
+problem is outside readers.) Options: multi-table commits (the Iceberg REST
+spec has a transactions endpoint, and some catalogs implement it; pyiceberg
+support unverified), or writing to a branch per model and publishing them
+together.
+
+### Run-level write-audit-publish on branches
+
+Opt-in: a run writes every model (and its state) to a branch named after
+the run, checks it there (signed-delta verification, data tests,
+completeness gates), then publishes by fast-forwarding `main`. How atomic
+the publish is depends on the catalog, and `drumlin plan` should say which
+guarantee applies:
+
+* **per-table Iceberg branches** (any catalog): one fast-forward commit per
+  table; the window where readers see a mix shrinks but doesn't close;
+* **catalog-level branches** (Nessie, lakeFS) or the multi-table commit
+  endpoint: the whole run appears at once.
+
+Polaris (checked Nov 2026): per-table branches only; catalog-level
+branching is a feature request (apache/polaris#3469, Jan 2026). It accepts
+multi-table commits, but runs each table through its own commit, and a Nov
+2025 dev-list thread doesn't settle whether the whole request is
+all-or-nothing: verify against the code before relying on it.
+
+Also gives: a failed run leaves only an abandoned branch; and development
+environments (a changed model runs on a branch, promotion is a
+fast-forward, not a rebuild; SQLMesh's "virtual environments"), which ties
+into "Model changes without full refreshes".
+
+What does *not* need to be published with the models: stats about source
+files (see "Per-file stats"). They describe immutable files, keyed by path:
+a row for a file no snapshot contains yet is never looked up, a missing row
+means reading the file, a duplicate is harmless. Publish them eagerly, in
+their own commits.
 
 ## State advance on maintenance-only skips
 
@@ -527,7 +559,10 @@ The biggest gap in the TPC-H runs: where two joined inputs both changed,
 to recomputing (Q3, Q5, Q7–Q10, Q12). Filter each full read by the delta's
 join keys (`l_orderkey IN (keys of Δorders)`), pruned by file stats where
 the keys cluster. See "Semi-join reduction in delta terms" above; signed
-deltas make it the deciding factor.
+deltas make it the deciding factor. Per-file key filters ("Per-file stats")
+make the pruning work for scattered keys, and a declared many-to-one
+relationship can drop the term altogether ("Declared keys and
+relationships").
 
 ### Cheaper fixed costs
 
@@ -570,6 +605,12 @@ multi-table transaction where the catalog supports it (the REST catalog's
 multi-table commit endpoint), instead of detecting a half-done run by
 comparing recorded inputs. Shares the mechanism with "Cross-model atomic
 publish".
+
+Without multi-table commits: attach the state to the target's own commit,
+as a Puffin statistics file referencing the new snapshot (Iceberg's
+`statistics` metadata; large state as blobs) or, for small markers, snapshot
+summary properties. Works with any catalog; needs a check that pyiceberg can
+set statistics in the same transaction as the data change.
 
 Longer term: one table holding the state columns, with a view exposing the
 query's columns (needs catalog view support; pyiceberg's SQL catalog has
@@ -774,3 +815,156 @@ UPDATE, so changed rows can be paired, but it says which *rows* changed, not
 which columns. The content diff already handles that case cheaply (few
 changed rows); the expensive case is the copy-on-write full rewrite, which
 is what the declaration (or V4 column files) is for.
+
+## Per-file stats
+
+Iceberg data files are immutable and a snapshot is a set of files, so stats
+computed for a file stay valid in every snapshot that contains it, and
+snapshot-level figures are roll-ups over files (for mergeable stats:
+counts, sketches, Bloom filters). Only files drumlin hasn't seen need
+computing, usually for free: while reading appended files for a delta, or
+while writing a model's files.
+
+What `drumlin plan` would use them for, by impact:
+
+1. **Key sets / Bloom filters on join keys.** Semi-join reduction: which
+   files of `lineitem` hold the changed `o_orderkey` values. Min/max bounds
+   don't help for scattered keys (every file's range overlaps). Also turns
+   the cost guard's `files_read` from a worst case into the real count,
+   before running anything.
+2. **Row fingerprints** (sorted key + row hash). A copy-on-write rewrite is
+   diffed against the old file's fingerprints, reading only the new file:
+   what blocks maintaining anything under the TPC-H spec refresh. Per-column
+   hashes would infer changed columns without the writer declaring them
+   (see "Declared changed columns"). Prefer v3 row lineage
+   (`_row_id`, `_last_updated_sequence_number`) where writers support it.
+3. **Distinct-count sketches (HLL / theta) on grouping keys**: how many groups
+   a delta touches vs. the total, to choose "merge only the touched groups"
+   over rewriting the state; theta sketches intersect, so the overlap with
+   stored groups can be estimated too.
+4. **Row and distinct counts as a cost model**: estimate delta-term output
+   rows, not just files read; the guard becomes a cost comparison.
+5. **Value sets for low-cardinality columns**: narrowing where neither
+   partitions nor min/max can.
+
+Storage: a hidden table next to the source, like `__drumlin_state`:
+`<source>__drumlin_file_stats (file_path, field_id, kind, blob)`, filled
+lazily, rows for files no snapshot references dropped. Alternatives: Puffin
+files in the source's metadata (Iceberg-native; custom blob types allowed;
+but writes to a table drumlin may not own, and per snapshot, not per file);
+Parquet Bloom filters inside files drumlin writes (nearly free, used by
+DataFusion on read).
+
+Prior art: Hudi's metadata table (column stats, Bloom index, record-level
+index: key → file) is the closest; Microsoft Hyperspace's data-skipping
+indexes (per-file sketches in a side store); Paimon file indexes; Iceberg
+Puffin theta sketches (Trino `ANALYZE`) and partition statistics; Delta's
+per-file stats and row tracking; Databricks Enzyme (cost-based choice
+between incremental techniques and recompute); Snowflake's search
+optimization service.
+
+First step: the hidden table holding item 1 only, feeding semi-join
+reduction. Row fingerprints next.
+
+## Declared keys and relationships (Apache Ossie)
+
+Apache Ossie (incubating; formerly Open Semantic Interchange, spec
+0.3.0.dev0, draft) declares datasets with `primary_key` / `unique_keys`,
+fields with `dimension.is_time`, `relationships` (`from` = many side, `to` =
+one side, `from_columns` / `to_columns`) and metrics as SQL. No stats,
+freshness, partitioning, grain, aggregation type or additivity.
+
+What drumlin can do with it:
+
+* **Skip join delta terms.** With `lineitem → orders` many-to-one and the
+  foreign key holding, newly appended orders with new keys can't match any
+  existing lineitem: `Δorders ⋈ lineitem_old` is empty. That term is the
+  full scan behind the 103–106% reads in the TPC-H pipeline runs; when new
+  facts arrive with their new parents, the join queries become maintainable
+  with no stats. Increasing keys make the check nearly free (every new
+  `o_orderkey` above the old lineitem files' max bound).
+* **Bound delta sizes.** A unique key on the one side: a many-to-one join
+  adds at most one output row per changed fact row; the cost guard's
+  estimate becomes exact.
+* **Pair diff rows.** A primary key pairs a removed and an added row into an
+  update, showing which columns changed.
+* **Choose stats** (below).
+
+Declared isn't enforced: Ossie doesn't say a relationship holds. A wrong
+declaration silently gives wrong output if drumlin trusts it, so verify
+cheaply (the bounds check, or a semi-join on the changed keys only) or
+report the assumption as unverified in `drumlin plan`. Iceberg's
+`identifier-field-ids` already give a primary key without Ossie; what Ossie
+adds is relationships.
+
+Plan: keys and relationships in drumlin's own model config, verified as
+above; imported from an Ossie file when present, so the dependency stays
+optional while the spec is a draft.
+
+### Choosing which stats to collect
+
+| Declared | Per-file stat | Used for |
+|---|---|---|
+| relationship columns, many side | Bloom filter / key list | semi-join reduction |
+| relationship columns, one side | min/max (free), key list if keys aren't increasing | proving new parent keys are new |
+| `primary_key` / `unique_keys` | row fingerprints | copy-on-write diffs, update pairing |
+| group-by dimensions | distinct-count sketch | touched-groups estimate |
+| low-cardinality dimensions | value set | narrowing |
+| `is_time` dimensions | min/max, ordering check | open-end and completeness column |
+| aggregated columns | row / null counts (mostly in manifests) | cost estimates |
+
+drumlin's compiled plans are the stronger evidence (what models actually
+join, group and filter on) but only cover existing models; Ossie adds keys
+and relationships no model uses yet, and how BI / AI tools query. Order:
+columns the plans use always; Ossie-only columns once a model uses them, or
+ahead of time if opted in. The declaration also picks the stat kind (a
+relationship column gets a key filter; a grouping-only column a sketch).
+Adding a column later means a one-off background backfill over existing
+files.
+
+## Per-file partial aggregates
+
+Beyond stats: per data file, its rows grouped by some dimensions, with SUM,
+COUNT, MIN/MAX and sketches per group. Immutable like the file; a
+snapshot's aggregate is the merge of its files' summaries.
+
+* **Removed files cost nothing to read**: a copy-on-write rewrite drops the
+  old file's summary and reads only the new file. Makes aggregates
+  maintainable under the TPC-H spec refresh without row fingerprints.
+* **MIN / MAX / COUNT(DISTINCT) become maintainable**: no inversion needed,
+  re-merge the current files' summaries (per-file max, per-file sketch).
+* **Some models need no data reads**: grouping keys a subset of the
+  summary's dimensions, mergeable measures, filters only on those
+  dimensions.
+
+Practicalities:
+
+* **Dimension choice.** A full cube is 2ⁿ groupings; store a few fine ones
+  and roll up coarser ones at query time (greedy view selection over the
+  lattice, as in Calcite lattices). Candidates from Ossie dimensions and
+  the plans' group-bys.
+* **Joins.** For a many-to-one join on a unique key (Ossie relationships),
+  aggregate the fact table by its foreign key first and join the dimension
+  after: summaries need only the fact's foreign-key columns, and dimension
+  changes don't touch them.
+* **Size.** Groups ≈ rows means no saving; measure the ratio per file and
+  stop collecting where it's poor.
+* **Merge-on-read deletes.** A file with delete files no longer matches its
+  summary: subtract the deleted rows (invertible measures only) or
+  recompute the summary.
+* **Many small files.** LSM-style: per-file summaries for recent, changing
+  files, compacted into one merged state (today's `__drumlin_state`) for
+  the stable rest.
+
+Prior art: ClickHouse projections (per immutable part, merged with parts,
+used by the optimizer automatically) is the closest; Pinot's star-tree
+index (per-segment partial cube); Druid ingestion rollup; Kylin cube
+segments; StarRocks / Doris rollups and async materialized views with
+query rewrite; Calcite lattices and materialized-view rewriting (on
+relational algebra, so they map onto Substrait); Cube.dev pre-aggregations
+partitioned by time.
+
+First step: per-file summaries for one model's aggregate, dimensions from
+its plan, used for create and refresh: close to the signed-delta code, and
+covers copy-on-write sources and MIN / MAX. Rewriting other models onto
+summaries, and Ossie-driven dimension choice, later.
